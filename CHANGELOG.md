@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sender: optional `track` on `send`/`emit`; on success the requester gets a
+  `delivery_sent` message with the Telegram `message_id`.
 - Sender: explicit `emit` action for `emit_sources` (text, buttons, photo or
   card to a valid `conversation_id`); bypasses reply turn and spam window.
 - Sender: add the `turn` control message — binds a slot and arms exactly one
