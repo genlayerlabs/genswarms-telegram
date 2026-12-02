@@ -220,4 +220,40 @@ defmodule Genswarms.Telegram.SenderAgentCardGuardTest do
     {:noreply, _} = Sender.handle_message(@slot, card(nil), state)
     assert [%{method: :send_rich_message}] = Fake.calls(fake)
   end
+
+  test "operator-granted slot: origin reports the conversation actually delivered to" do
+    {fake, state} = state(&policy/1, %{action_grants: %{message_ops: [@slot]}})
+
+    msg = %{
+      "action" => "copy_message",
+      "conversation_id" => "tg:5:0",
+      "from_chat_id" => "@source",
+      "message_id" => 1,
+      "reply_markup" => @ok
+    }
+
+    {:noreply, _} = Sender.handle_message(@slot, msg, state)
+    assert_received {:guard, %{conversation_id: "tg:5:0"}, nil, true}
+    assert [%{method: :copy_message, payload: %{chat_id: "5"}}] = Fake.calls(fake)
+  end
+
+  test "send_batch refuses agent-like or bound sources even if listed" do
+    batch = %{
+      "action" => "send_batch",
+      "recipients" => ["tg:7:0"],
+      "text" => "x",
+      "buttons" => @forged
+    }
+
+    for {source, slots} <- [
+          {@slot, %{@slot => @cid}},
+          {"telegram_agent_9", %{}},
+          {"helper", %{"helper" => @cid}}
+        ] do
+      {fake, state} = state(&policy/1, %{batch_sources: [source]})
+      {:reply, body, _} = Sender.handle_message(source, batch, %{state | slots: slots})
+      assert body =~ ~r/unauthorized_batch|unbound_slot/
+      assert Fake.calls(fake) == []
+    end
+  end
 end

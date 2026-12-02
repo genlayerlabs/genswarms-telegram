@@ -396,7 +396,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
   # The guard sees the effective markup, and the message is then pinned to it
   # (every send path reads the same value), so no other field can smuggle a
   # keyboard past it. Fails closed on a crash or a non-contract return.
-  defp guard_agent_card(from, action, msg, %{caller: :bound_slot}, state)
+  defp guard_agent_card(from, action, msg, %{caller: :bound_slot} = gate, state)
        when not is_nil(state.agent_card_guard) do
     card = if is_map(msg["card"]), do: msg["card"]
 
@@ -408,7 +408,8 @@ defmodule Genswarms.Telegram.Objects.Sender do
         action: action,
         from: from,
         slot: slot,
-        conversation_id: state.slots[slot],
+        # where it will really go (operator grants use the payload target)
+        conversation_id: guarded_target(from, msg, gate, state),
         reply_markup: markup
       }
 
@@ -423,6 +424,13 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp guard_agent_card(_from, _action, msg, _gate, _state), do: {:allow, msg}
+
+  defp guarded_target(from, msg, gate, state) do
+    case resolve_message_target(from, Map.put(msg, @gate_key, gate), state, state.send_sources) do
+      {:ok, cid} -> cid
+      _error -> nil
+    end
+  end
 
   defp carries_markup?(msg, card) do
     not is_nil(msg["buttons"] || msg["reply_markup"]) or
@@ -585,9 +593,13 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp authorize_plumbing_action(from, :send_batch, _msg, state) do
-    if from in state.batch_sources,
-      do: {:ok, %{class: :plumbing}},
-      else: {:error, :unauthorized_batch}
+    # Batch jobs go out as :internal (unguarded), so never from an agent slot.
+    from_s = to_string(from)
+
+    if from in state.batch_sources and not agent_like?(from_s, state) and
+         not Map.has_key?(state.slots, from_s),
+       do: {:ok, %{class: :plumbing}},
+       else: {:error, :unauthorized_batch}
   end
 
   defp authorize_plumbing_action(from, :slot_reply, _msg, state) do
