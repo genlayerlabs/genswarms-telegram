@@ -106,6 +106,45 @@ defmodule Genswarms.Telegram.Objects.IngressPollHealthRedactionTest do
     end)
   end
 
+  defmodule CrashStore do
+    def read_offset(_bot_ref), do: raise("store down: #{"123456:SECRET-poll-health-token"}")
+  end
+
+  defmodule UpdateErrorStore do
+    def read_offset(_bot_ref), do: 0
+    def write_offset(_bot_ref, _offset), do: :ok
+    def update_seen?(_bot_ref, _id), do: false
+    def mark_update_seen(_bot_ref, _id), do: {:error, {:disk, "123456:SECRET-poll-health-token"}}
+  end
+
+  defp status_after(result, config) do
+    {:ok, state} = Ingress.init(Map.merge(%{bot_token: @token}, config))
+
+    {{:noreply, state}, _log} =
+      with_log(fn -> Ingress.handle_info({:telegram_poll_result, result}, state) end)
+
+    {:reply, json, _} = Ingress.handle_message(:test, ~s({"action":"status"}), state)
+    json
+  end
+
+  test "a crash while handling the poll result never leaks the token" do
+    json = status_after({:ok, [], 1}, %{store: CrashStore})
+    assert Jason.decode!(json)["last_error"] =~ "[REDACTED]"
+    refute json =~ @token
+  end
+
+  test "an {:error, reason} from an update never leaks the token" do
+    json = status_after({:ok, [%{"update_id" => 1}], 2}, %{store: UpdateErrorStore})
+    assert Jason.decode!(json)["last_error"] =~ "[REDACTED]"
+    refute json =~ @token
+  end
+
+  test "last_error is capped at 500 chars" do
+    json = status_after({:error, String.duplicate("x", 5_000)}, %{})
+    last_error = Jason.decode!(json)["last_error"]
+    assert String.length(last_error) == 500
+  end
+
   test "a poll error carrying the token never leaks it into status" do
     json = poll_once(LeakyErrorClient)
     assert Jason.decode!(json)["last_error"] =~ "[REDACTED]"
