@@ -381,4 +381,12 @@ defmodule Genswarms.Telegram.SenderTurnClampTest do
     s = turn(s, %{"reply_to_message_id" => 2})
     assert s.owed[@cid] == 1
   end
+
+  test "a retried turn whose id aged out of the inbound cache owes nothing extra", %{state: s} do
+    s = Enum.reduce(1..9, s, &turn(&2, %{"reply_to_message_id" => &1}))
+    assert s.owed[@cid] == 9
+
+    s = turn(s, %{"reply_to_message_id" => 1})
+    assert s.owed[@cid] == 9
+  end
 end
