@@ -170,8 +170,7 @@ defmodule Genswarms.Telegram.DeliveryObservabilityHooksTest do
       )
 
     assert %{"ok" => false} = Jason.decode!(body)
-
-    assert_received {:action_refused, :host_notifier,
-                     %{action: "send", reason: :unauthorized_target}}
+    assert_received {:action_refused, :host_notifier, %{action: "send", reason: :unauthorized_target}}
   end
+
 end
