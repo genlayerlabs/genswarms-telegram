@@ -389,4 +389,108 @@ defmodule Genswarms.Telegram.SenderTurnClampTest do
     s = turn(s, %{"reply_to_message_id" => 1})
     assert s.owed[@cid] == 9
   end
+
+  test "bug A: a turn for another chat releases the old chat's owed credits", %{state: s} do
+    s =
+      s
+      |> turn(%{"reply_to_message_id" => 1})
+      |> turn(%{"reply_to_message_id" => 2})
+      |> turn(%{"conversation_id" => @other, "reply_to_message_id" => 3})
+
+    refute Map.has_key?(s.owed, @cid)
+
+    s = s |> turn(%{"reply_to_message_id" => 4}) |> reply("answer")
+    refute Map.has_key?(s.owed, @cid)
+    refute Map.has_key?(s.typing, @cid)
+  end
+
+  test "bug A: unbind_session and bind_session release the queue's owed credits", %{state: s} do
+    unbind = %{"action" => "unbind_session", "slot" => to_string(@slot)}
+    bind = %{"action" => "bind_session", "slot" => to_string(@slot), "conversation_id" => @other}
+
+    for clear <- [unbind, bind] do
+      cleared =
+        s
+        |> turn(%{"reply_to_message_id" => 1})
+        |> turn(%{"reply_to_message_id" => 2})
+        |> control(clear)
+
+      refute Map.has_key?(cleared.owed, @cid)
+    end
+  end
+
+  test "bug B: retrying an expired turn re-credits it, so the spam window cannot hold it" do
+    s = boot(%{turn_ttl_ms: 20}) |> turn(%{"reply_to_message_id" => 1}) |> reply("a")
+    s = turn(s, %{"reply_to_message_id" => 2})
+    Process.sleep(30)
+    s = s |> turn(%{"reply_to_message_id" => 2}) |> reply("b")
+
+    assert ["b", "a"] = Enum.map(sends(s), & &1.payload.text)
+    assert s.held == %{}
+  end
+
+  defp turn_credits(state, cid) do
+    state.turns
+    |> Map.values()
+    |> Enum.filter(&(&1.cid == cid))
+    |> Enum.map(&length(&1.queue))
+    |> Enum.sum()
+  end
+
+  defp step(s, {:turn, cid, parent}),
+    do: turn(s, %{"conversation_id" => cid, "reply_to_message_id" => parent})
+
+  defp step(s, :expire) do
+    Process.sleep(60)
+    s
+  end
+
+  defp step(s, {:reply, parent}) do
+    msg = %{"action" => "reply", "text" => "r#{System.unique_integer([:positive])}"}
+    msg = if parent, do: Map.put(msg, "reply_to_message_id", parent), else: msg
+
+    case Sender.handle_message(@slot, msg, s) do
+      {:noreply, s} -> s
+      {:reply, _body, s} -> s
+    end
+  end
+
+  defp step(s, {:control, action}) do
+    control(s, %{"action" => action, "slot" => to_string(@slot), "conversation_id" => @cid})
+  end
+
+  test "property: turn credits in owed always equal queued entries per chat" do
+    :rand.seed(:exsss, {1, 2, 3})
+
+    ops = fn ->
+      case :rand.uniform(10) do
+        n when n <= 3 -> {:turn, @cid, Enum.random([nil, 1, 2, 3, 4])}
+        4 -> {:turn, @other, Enum.random([nil, 5, 6])}
+        n when n <= 7 -> {:reply, Enum.random([nil, nil, 1, 2, 9])}
+        8 -> :expire
+        9 -> {:control, "unbind_session"}
+        10 -> {:control, "bind_session"}
+      end
+    end
+
+    for _run <- 1..40 do
+      ops_list = for _ <- 1..12, do: ops.()
+
+      final =
+        Enum.reduce(ops_list, boot(%{turn_ttl_ms: 50}), fn op, s ->
+          s = step(s, op)
+
+          for cid <- [@cid, @other] do
+            assert Map.get(s.owed, cid, 0) == turn_credits(s, cid),
+                   "#{cid} after #{inspect(op)} in #{inspect(ops_list)}"
+          end
+
+          s
+        end)
+
+      final = step(final, {:control, "unbind_session"})
+      assert final.turns == %{}
+      assert final.owed == %{}
+    end
+  end
 end
