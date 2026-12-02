@@ -218,6 +218,25 @@ when the rate limit is off), and past 10,000 keys the least-recent half is
 evicted. `max_chars` counts the raw text. A raising host fun is logged and the
 message passes; any other `spam_guard` value raises at boot.
 
+## Topic thread normalization
+
+Telegram sets `message_thread_id` on any group reply (it is the reply-chain
+root), not only on forum topics. `thread_mode` in ingress config (or the
+`thread_mode:` option of `Parser.parse_update/2` and `Webhook.parse/3`) picks
+how it maps to `tg:<chat_id>:<thread_id>`, for messages and callbacks alike:
+
+- `:forum_topics_only` (default) — only messages with `is_topic_message` keep
+  their thread; ordinary group replies stay in the main conversation, thread `0`.
+- `:telegram_strict` — use `message_thread_id` whenever present (each reply
+  chain becomes its own conversation).
+- `fn message -> thread_id end` (Elixir config only) — gets the raw Telegram
+  message map and must return a non-negative integer or integer string (`0` =
+  main conversation). A raise or any other return is logged and falls back to
+  `:forum_topics_only`.
+
+The two modes may be given as strings (JSON config). Any other value raises at
+boot.
+
 ## Security Model
 
 Agents do not choose Telegram targets. Sender binds an opaque slot to a
@@ -473,6 +492,29 @@ raises when the sender starts.
   than `:allow` / `{:reject, reason}` rejects the message. Unset (the default)
   keeps the old behaviour.
 
+### Delivery feedback for tracked sends
+
+A trusted object that needs the Telegram `message_id` (e.g. to edit a status
+card later) adds an opaque `track` to `send` or `emit`:
+
+```json
+{"action":"emit","conversation_id":"tg:123:0","text":"Current status","track":{"kind":"status","id":"abc"}}
+```
+
+On success the sender messages the requester back:
+
+```json
+{"action":"delivery_sent","track":{"kind":"status","id":"abc"},"conversation_id":"tg:123:0","message_id":789,"kind":"text","status":"sent"}
+```
+
+- `track` must be a JSON object or string, at most 512 bytes encoded;
+  anything else is refused with `:invalid_track` before any Bot API call.
+- Feedback goes only to the requesting object, never to agent slots or
+  internal jobs, and only when Telegram returned a `message_id` (for chunked
+  text, the last chunk's). `kind` is `text`, `photo` or `card`.
+- Untracked sends, refused sources and failed sends get no feedback; failures
+  stay in the `audit` trail and the delivery hooks.
+
 ### Trusted `slot_reply` content
 
 `slot_reply` lets a trusted helper object answer for an agent slot without
@@ -522,21 +564,35 @@ agent reply:
   goes to the bound conversation, ignoring any `conversation_id` in the payload,
   and spends the allowance. Optional `reply_to_message_id` threads that reply
   when it carries no parent of its own.
-- Further replies from the slot before the next `turn` make no Bot API call:
+- Once the allowances run out, further replies from the slot make no Bot API call:
   they are recorded in `audit` as `{:error, :turn_spent}` and reported via the
   `reply_suppressed` effect with `origin: :turn_clamp`.
-- A new `turn` re-arms exactly one reply. `unbind_session` clears the binding
-  and the allowance; unbound agent slots still fail closed.
+- Each `turn` adds one allowance. Overlapping turns for the same conversation
+  queue in order (at most 20 per slot, oldest dropped): two user messages
+  before the agent answers allow two replies, threaded to the first message
+  and then the second. A `turn` without `reply_to_message_id` (for example a
+  wake) queues an unthreaded allowance. A `turn` for a different conversation
+  drops the queued ones.
+- A `turn` flushes any held reply tail for the conversation first, like
+  `typing`. A `typing` and a `turn` for the same inbound message owe one reply,
+  whichever arrives first.
+- `unbind_session` clears the binding and the allowances; unbound agent slots
+  still fail closed.
 
-Compatibility: `bind_session` is unchanged and does not arm a clamp, so slots that
-never received a `turn` keep multi-reply behaviour (subject to the conversation spam
-window). Only `reply` is clamped; `send`, cards, and media are not.
+Compatibility: `bind_session` never arms a clamp and clears any earlier `turn`
+allowances for the slot, so slots bound with it keep multi-reply behaviour
+(subject to the conversation spam window). Only `reply` is clamped; `send`,
+cards, and media are not.
 
 `SessionRuntime.Default` sends `turn` by default, once per routed message or
 `agent_wake`, with `reply_to_message_id` set to the inbound user message (none
 for wakes and button presses). Ingress passes that id to `bind_session/4` as
-`opts.reply_to_message_id`, so custom runtimes can use it too. Agents that
-answer one turn with several `reply` calls should opt out:
+`opts.reply_to_message_id`, so custom runtimes can use it too.
+
+Behaviour change: under this default, extra `reply` parts within one turn are
+**dropped** (audit `{:error, :turn_spent}`, `reply_suppressed` effect), not
+held and coalesced as with `bind_session`. Hosts whose agents send multi-part
+answers should opt out:
 
 ```elixir
 session_opts: %{binding_protocol: :bind_session}

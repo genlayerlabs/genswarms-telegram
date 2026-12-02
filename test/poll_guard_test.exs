@@ -131,7 +131,33 @@ defmodule Genswarms.Telegram.PollGuardFailOpenTest do
 
   test "a lock environment error (socket path too long) fails open and still polls" do
     config = %{bot_token: "#{System.unique_integer([:positive])}:t", poll_enabled: true}
-    assert {:ok, %{poll_lock: nil}} = Ingress.init(config)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, %{poll_lock: nil}} = Ingress.init(config)
+      end)
+
+    assert log =~ "WITHOUT the singleton guard"
     assert_receive :poll
+  end
+end
+
+defmodule Genswarms.Telegram.PollGuardNoTokenTest do
+  # clears GENSWARMS_TELEGRAM_BOT_TOKEN, so not async
+  use ExUnit.Case, async: false
+
+  alias Genswarms.Telegram.Objects.Ingress
+
+  test "with no token configured or in env, the lock falls back to bot_ref" do
+    old = System.get_env("GENSWARMS_TELEGRAM_BOT_TOKEN")
+    System.delete_env("GENSWARMS_TELEGRAM_BOT_TOKEN")
+    on_exit(fn -> if old, do: System.put_env("GENSWARMS_TELEGRAM_BOT_TOKEN", old) end)
+
+    ref = "bot-notoken-#{System.unique_integer([:positive])}"
+    config = %{bot_ref: ref, poll_enabled: true}
+    assert {:ok, state} = Ingress.init(config)
+    assert state.token == nil
+    assert {:error, {:poll_locked, ^ref}} = Ingress.init(config)
+    Ingress.terminate(:shutdown, state)
   end
 end

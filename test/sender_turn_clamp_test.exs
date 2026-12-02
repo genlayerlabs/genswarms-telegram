@@ -129,4 +129,96 @@ defmodule Genswarms.Telegram.SenderTurnClampTest do
     assert [%{payload: %{text: "one"}}] = sends(s)
     assert Map.has_key?(s.held, @cid)
   end
+
+  defp parents(state),
+    do: Enum.map(sends(state), &get_in(&1.payload, [:reply_parameters, :message_id]))
+
+  test "overlapping turns queue: replies thread to 1 then 2, third is suppressed", %{state: s} do
+    s =
+      s
+      |> turn(%{"reply_to_message_id" => 1})
+      |> turn(%{"reply_to_message_id" => 2})
+      |> reply("a")
+      |> reply("b")
+      |> reply("c")
+
+    assert ["b", "a"] = Enum.map(sends(s), & &1.payload.text)
+    assert [2, 1] = parents(s)
+    assert [%{result: {:error, :turn_spent}} | _] = s.sent
+  end
+
+  test "a turn without a parent enqueues an unthreaded allowance", %{state: s} do
+    s = s |> turn(%{"reply_to_message_id" => 1}) |> turn() |> reply("a") |> reply("b")
+
+    assert [nil, 1] = parents(s)
+  end
+
+  test "a turn for another conversation drops stale queued parents", %{state: s} do
+    s =
+      s
+      |> turn(%{"reply_to_message_id" => 1})
+      |> turn(%{"reply_to_message_id" => 2})
+      |> turn(%{"conversation_id" => @other, "reply_to_message_id" => 3})
+      |> reply("a")
+      |> reply("b")
+
+    assert [%{conversation_id: @other, payload: %{reply_parameters: %{message_id: 3}}}] =
+             sends(s)
+  end
+
+  test "the per-slot turn queue is bounded, dropping the oldest", %{state: s} do
+    s = Enum.reduce(1..25, s, &turn(&2, %{"reply_to_message_id" => &1}))
+
+    assert %{queue: queue} = s.turns[to_string(@slot)]
+    assert queue == Enum.to_list(6..25)
+  end
+
+  test "bind_session after a turn removes the clamp", %{state: s} do
+    s =
+      s
+      |> turn()
+      |> reply("one")
+      |> control(%{
+        "action" => "bind_session",
+        "slot" => to_string(@slot),
+        "conversation_id" => @cid
+      })
+      |> reply("two")
+      |> reply("three")
+
+    refute Enum.any?(s.sent, &match?(%{result: {:error, :turn_spent}}, &1))
+    refute_received {:suppressed, _, %{origin: :turn_clamp}}
+  end
+
+  test "a turn flushes the previous turn's held tail first", %{state: s} do
+    s =
+      s
+      |> control(%{
+        "action" => "bind_session",
+        "slot" => to_string(@slot),
+        "conversation_id" => @cid
+      })
+      |> reply("one")
+      |> reply("tail")
+
+    assert Map.has_key?(s.held, @cid)
+    s = s |> turn() |> reply("answer")
+
+    assert s.held == %{}
+    assert ["answer", "tail", "one"] = Enum.map(sends(s), & &1.payload.text)
+  end
+
+  test "typing and turn for the same message owe one reply in either order", %{state: s} do
+    typing = %{"action" => "typing", "conversation_id" => @cid, "message_id" => 5}
+
+    a = s |> control(typing) |> turn(%{"reply_to_message_id" => 5})
+    b = s |> turn(%{"reply_to_message_id" => 5}) |> control(typing)
+
+    assert a.owed[@cid] == 1
+    assert b.owed[@cid] == 1
+
+    assert (s
+            |> turn(%{"reply_to_message_id" => 6})
+            |> turn(%{"reply_to_message_id" => 7})).owed[@cid] == 2
+  end
 end
