@@ -511,7 +511,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp authorize_named_agent_action(from, action, group, msg, state, caller) do
-    emit? = action != "progress" and emitter?(from, state)
+    emit? = emit_action?(action, group) and emitter?(from, state)
 
     direct_sources =
       cond do
@@ -3679,9 +3679,14 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
   defp named_agent_capability_action?(action, group, from, state) do
     cond do
-      targetless_agent_action?(action, group) -> true
-      delete_action?(action) -> operator_granted?(from, :message_ops, state)
-      true -> from in state.send_sources or emitter?(from, state)
+      targetless_agent_action?(action, group) ->
+        true
+
+      delete_action?(action) ->
+        operator_granted?(from, :message_ops, state)
+
+      true ->
+        from in state.send_sources or (emit_action?(action, group) and emitter?(from, state))
     end
   end
 
@@ -3900,6 +3905,10 @@ defmodule Genswarms.Telegram.Objects.Sender do
     from_s in state.emit_sources and not agent_like?(from_s, state) and
       not Map.has_key?(state.slots, from_s)
   end
+
+  # The emit grant covers new deliveries only: no edits, reactions or stops.
+  defp emit_action?(action, group),
+    do: group == :media or action in ~w(send send_card stream_card stream_text)
 
   defp normalize_sources(l) when is_list(l), do: Enum.map(l, &to_string/1)
   defp normalize_sources(_), do: []

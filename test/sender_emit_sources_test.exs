@@ -129,4 +129,27 @@ defmodule Genswarms.Telegram.SenderEmitSourcesTest do
     {:reply, body, _} = Sender.handle_message(:reminders, %{"action" => "capabilities"}, s)
     assert body =~ "\"send\""
   end
+
+  test "emitters cannot edit, react or stop messages" do
+    {fake, s} = state(emit_sources: [:reminders])
+
+    for action <-
+          ~w(edit_message edit_caption edit_reply_markup edit_card stop_poll edit_live_location set_reaction) do
+      msg = %{
+        "action" => action,
+        "conversation_id" => @cid,
+        "message_id" => 1,
+        "text" => "x",
+        "reaction" => "👍"
+      }
+
+      assert error(Sender.handle_message(:reminders, msg, s)) == ":unauthorized_target", action
+    end
+
+    assert Fake.calls(fake) == []
+
+    {:reply, body, _} = Sender.handle_message(:reminders, %{"action" => "capabilities"}, s)
+    refute body =~ "\"edit_message\""
+    refute body =~ "\"set_reaction\""
+  end
 end
