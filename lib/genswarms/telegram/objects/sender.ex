@@ -675,30 +675,29 @@ defmodule Genswarms.Telegram.Objects.Sender do
       # dropped, expiring after turn_ttl_ms); a turn for another conversation
       # replaces stale parents. A retried turn (same integer parent) is a no-op.
       # Entries the TTL or the bound drop give back their owed credit.
-      {queue, released} =
+      {queue, released, queued?} =
         case Map.get(state.turns, slot) do
           %{cid: ^cid, queue: q0} ->
             live = live_turns(q0, now, state)
-
-            q =
-              if is_integer(parent) and List.keymember?(live, parent, 0),
-                do: live,
-                else: live ++ [{parent, now}]
-
+            queued? = is_integer(parent) and List.keymember?(live, parent, 0)
+            q = if queued?, do: live, else: live ++ [{parent, now}]
             kept = Enum.take(q, -@turn_queue_max)
-            {kept, length(q0) - length(live) + length(q) - length(kept)}
+            {kept, length(q0) - length(live) + length(q) - length(kept), queued?}
 
           _ ->
-            {[{parent, now}], 0}
+            {[{parent, now}], 0, false}
         end
 
       # the turn owes its reply, so the conversation spam window can't hold
-      # it (owe_once: no double count with `typing`); a held tail from the
-      # previous turn flushes first, as in `typing`
+      # it (owe_once: no double count with `typing`; a retried turn already
+      # queued owes nothing, even if its id aged out of the inbound cache); a
+      # held tail from the previous turn flushes first, as in `typing`
+      owe = if queued?, do: &note_inbound/3, else: &owe_once/3
+
       state =
         slot
         |> rebind_chat_lease(cid, state)
-        |> owe_once(cid, parent)
+        |> owe.(cid, parent)
         |> release_owed(cid, released)
         |> then(&flush_held(cid, &1))
 
