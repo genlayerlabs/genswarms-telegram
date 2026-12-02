@@ -513,16 +513,19 @@ defmodule Genswarms.Telegram.Objects.Ingress do
   defp validate_spam_guard!(opts) do
     cfg = SpamGuard.config(opts)
     limits = [cfg.window, cfg.max_per_min, cfg.max_repeat, cfg.max_chars]
+    # ponytail: 1000 caps per-key bucket size; raise if a host needs more
+    counts_bounded? = cfg.max_per_min <= 1_000 and cfg.max_repeat <= 1_000
 
-    if is_boolean(cfg.enabled) and Enum.all?(limits, &(is_integer(&1) and &1 >= 0)),
-      do: cfg,
-      else: invalid_spam_guard!(opts)
+    if is_boolean(cfg.enabled) and Enum.all?(limits, &(is_integer(&1) and &1 >= 0)) and
+         counts_bounded?,
+       do: cfg,
+       else: invalid_spam_guard!(opts)
   end
 
   defp invalid_spam_guard!(value) do
     raise ArgumentError,
           "spam_guard must be nil, a boolean, a 1-arity fun, or a map/keyword list with " <>
-            "non-negative integer limits and boolean enabled, got: " <>
+            "non-negative integer limits (max_per_min/max_repeat <= 1000) and boolean enabled, got: " <>
             inspect(value)
   end
 
