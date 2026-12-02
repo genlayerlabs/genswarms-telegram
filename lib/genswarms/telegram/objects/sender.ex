@@ -165,6 +165,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
       typing: %{},
       chat_leases: %{},
       ingress_typing: MapSet.new(),
+      typing_refs: %{},
       owed: %{},
       last_reply_ms: %{},
       last_reply_sig: %{},
@@ -287,6 +288,14 @@ defmodule Genswarms.Telegram.Objects.Sender do
     end
   end
 
+  # Only the latest timer per conversation may tick; a timer left over from a
+  # stopped-and-restarted typing loop is ignored.
+  def handle_info({:typing, cid, ref}, state) do
+    if Map.get(state.typing_refs, cid) == ref,
+      do: handle_info({:typing, cid}, state),
+      else: {:noreply, state}
+  end
+
   def handle_info({:typing, cid}, state) do
     case Map.get(state.typing, cid) do
       nil ->
@@ -300,13 +309,14 @@ defmodule Genswarms.Telegram.Objects.Sender do
              owed: Map.delete(state.owed, cid),
              chat_leases: drop_leases_for(state.chat_leases, cid),
              ingress_typing: MapSet.delete(state.ingress_typing, cid),
+             typing_refs: Map.delete(state.typing_refs, cid),
              last_reply_ms: Map.delete(state.last_reply_ms, cid),
              last_reply_sig: Map.delete(state.last_reply_sig, cid)
          }}
 
       n ->
         send_chat_action(state, cid)
-        Process.send_after(self(), {:typing, cid}, 4_000)
+        state = schedule_typing(state, cid)
         {:noreply, %{state | typing: Map.put(state.typing, cid, n - 1)}}
     end
   end
@@ -579,10 +589,12 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp authorize_plumbing_action(from, :chat_action, _msg, state) do
-    # Agent slots must not drive typing in another slot's conversation.
-    if from in state.chat_action_sources and not agent_like?(to_string(from), state),
-      do: {:ok, %{class: :plumbing}},
-      else: {:error, :unauthorized_action}
+    # Agent slots (prefixed or bound under any name) must not drive typing in
+    # another slot's conversation.
+    if from in state.chat_action_sources and
+         match?(%{kind: :named_object}, caller_scope(from, state)),
+       do: {:ok, %{class: :plumbing}},
+       else: {:error, :unauthorized_action}
   end
 
   # Explicit proactive send: only `emit_sources` (never agent slots), and the
@@ -4297,23 +4309,34 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp start_typing(cid, state) do
-    unless Map.has_key?(state.typing, cid) do
-      send_chat_action(state, cid)
-      Process.send_after(self(), {:typing, cid}, 4_000)
-    end
+    state =
+      if Map.has_key?(state.typing, cid) do
+        state
+      else
+        send_chat_action(state, cid)
+        schedule_typing(state, cid)
+      end
 
     %{state | typing: Map.put(state.typing, cid, @max_typing_ticks)}
   end
 
-  # A lease never cancels typing started by an inbound `typing`; that ends on
-  # reply. A `turn` alone owes a reply but starts no typing, so it does not count.
+  defp schedule_typing(state, cid) do
+    ref = make_ref()
+    Process.send_after(self(), {:typing, cid, ref}, 4_000)
+    %{state | typing_refs: Map.put(state.typing_refs, cid, ref)}
+  end
+
+  # A lease never cancels typing started by an inbound `typing` (that ends on
+  # reply) or typing another slot's lease still holds. A `turn` alone owes a
+  # reply but starts no typing, so it does not count.
   defp stop_chat_lease(slot, state) do
     {cid, leases} = Map.pop(state.chat_leases, slot)
     state = %{state | chat_leases: leases}
 
-    if cid && not MapSet.member?(state.ingress_typing, cid),
-      do: %{state | typing: Map.delete(state.typing, cid)},
-      else: state
+    if cid && not MapSet.member?(state.ingress_typing, cid) &&
+         cid not in Map.values(leases),
+       do: %{state | typing: Map.delete(state.typing, cid)},
+       else: state
   end
 
   defp rebind_chat_lease(slot, cid, state) do
@@ -4343,10 +4366,13 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp keep_typing(cid, state) do
-    unless Map.has_key?(state.typing, cid) do
-      send_chat_action(state, cid)
-      Process.send_after(self(), {:typing, cid}, 4_000)
-    end
+    state =
+      if Map.has_key?(state.typing, cid) do
+        state
+      else
+        send_chat_action(state, cid)
+        schedule_typing(state, cid)
+      end
 
     %{state | typing: Map.put(state.typing, cid, @max_typing_ticks)}
   end
