@@ -164,8 +164,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
               "#{inspect(kind)} #{inspect(reason)}"
           )
 
-          {%{state | poll_failures: failures} |> Map.put(:last_error, inspect({kind, reason})),
-           []}
+          {%{state | poll_failures: failures}
+           |> Map.put(:last_error, poll_error_text({kind, reason}, state)), []}
       end
 
     notify_health_sink(state)
@@ -186,7 +186,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
 
     state =
       %{state | poll_ref: nil, poll_pid: nil, poll_failures: failures}
-      |> Map.put(:last_error, inspect(reason))
+      |> Map.put(:last_error, poll_error_text(reason, state))
 
     schedule_poll(state)
     {:noreply, state}
@@ -640,7 +640,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
         |> Map.put(:last_error, nil)
       else
         %{state | poll_failures: state.poll_failures + 1}
-        |> Map.put(:last_error, inspect(status))
+        |> Map.put(:last_error, poll_error_text(status, state))
       end
 
     {state, messages}
@@ -656,7 +656,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
         else: state.conflict_count
 
     {%{state | poll_failures: failures, conflict_count: conflict_count}
-     |> Map.put(:last_error, inspect(reason)), []}
+     |> Map.put(:last_error, poll_error_text(reason, state)), []}
   end
 
   defp process_polled_updates(updates, state) do
@@ -781,6 +781,18 @@ defmodule Genswarms.Telegram.Objects.Ingress do
     end
 
     :ok
+  end
+
+  # `status` answers any caller, and poll crash reasons carry the call args
+  # (client_opts holds the bot token). Redact before truncating so a cut can
+  # never leave a partial token behind.
+  defp poll_error_text(reason, state) do
+    text = inspect(reason, limit: 50, printable_limit: :infinity)
+
+    [Map.get(state, :token), Keyword.get(Map.get(state, :client_opts, []), :token)]
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.reduce(text, &String.replace(&2, &1, "[REDACTED]"))
+    |> String.slice(0, 500)
   end
 
   defp log_poll_error(failures, {:error, reason}) do
