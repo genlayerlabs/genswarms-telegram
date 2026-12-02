@@ -156,4 +156,13 @@ defmodule Genswarms.Telegram.IngressSpamGuardTest do
     {reply, _} = send_text(state, "good")
     refute reply["skipped"]
   end
+
+  test "guard state is capped and evicts least-recent buckets first" do
+    big = Map.new(1..10_001, fn i -> {"k#{i}", [{i, "x"}]} end)
+    {:pass, capped} = Genswarms.Telegram.SpamGuard.eval(big, "fresh", "hi", 99_999, %{})
+
+    assert map_size(capped) == 5_001
+    assert Map.has_key?(capped, "fresh") and Map.has_key?(capped, "k10001")
+    refute Map.has_key?(capped, "k1")
+  end
 end

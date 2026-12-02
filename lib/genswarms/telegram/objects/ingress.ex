@@ -4,6 +4,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
   """
 
   alias Genswarms.Telegram.{Adapter, Addressing, Client, ConversationId, Parser, Poller}
+  alias Genswarms.Telegram.SpamGuard
   require Logger
 
   def init(config \\ %{}) do
@@ -68,6 +69,11 @@ defmodule Genswarms.Telegram.Objects.Ingress do
           "callback_query",
           "my_chat_member"
         ]),
+      # Opt-in spam guard (#11), checked after addressing, before session
+      # spawn. nil/false = off; true/map = built-in SpamGuard limits;
+      # fn event -> :pass | {:skip, reason} = host policy.
+      spam_guard: spam_guard_config(Map.get(config, :spam_guard)),
+      spam_buckets: %{},
       routed: [],
       replies: []
     }
@@ -407,9 +413,39 @@ defmodule Genswarms.Telegram.Objects.Ingress do
 
   defp handle_text_event(event, state) do
     if addressed?(event, state) do
-      deliver_to_session(event, state)
+      case spam_check(event, state) do
+        {:pass, state} -> deliver_to_session(event, state)
+        {:skip, reason, state} -> skip_event(event, reason, state)
+      end
     else
       skip_event(event, "not_addressed", state)
+    end
+  end
+
+  defp spam_guard_config(guard) when guard in [nil, false], do: nil
+  defp spam_guard_config(true), do: SpamGuard.config(%{})
+  defp spam_guard_config(fun) when is_function(fun, 1), do: fun
+  defp spam_guard_config(opts), do: SpamGuard.config(opts)
+
+  defp spam_check(event, state) do
+    case Map.get(state, :spam_guard) do
+      nil ->
+        {:pass, state}
+
+      fun when is_function(fun, 1) ->
+        case fun.(event) do
+          {:skip, reason} -> {:skip, reason, state}
+          _ -> {:pass, state}
+        end
+
+      cfg ->
+        key = {event.chat_id, get_in(event, [:identity, :user_id])}
+        now = System.system_time(:second)
+
+        case SpamGuard.eval(Map.get(state, :spam_buckets, %{}), key, event.text, now, cfg) do
+          {:pass, buckets} -> {:pass, Map.put(state, :spam_buckets, buckets)}
+          {:skip, reason, buckets} -> {:skip, reason, Map.put(state, :spam_buckets, buckets)}
+        end
     end
   end
 
@@ -561,7 +597,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
     # queue is not stuck — but `poll_failures` is the health signal the host
     # reads through `notify_health_sink/1`, and silently absorbing crashes here
     # would zero the one counter that makes this class of fault visible.
-    status = if Map.get(state, :crashed_updates, 0) > 0, do: {:error, :update_crashed}, else: status
+    status =
+      if Map.get(state, :crashed_updates, 0) > 0, do: {:error, :update_crashed}, else: status
 
     state =
       if status == :ok do
