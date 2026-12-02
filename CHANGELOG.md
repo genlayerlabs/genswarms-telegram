@@ -4,12 +4,42 @@
 
 - Sender: add the `turn` control message — binds a slot and arms exactly one
   agent reply until the next `turn`; `bind_session` is unchanged.
+- Parser/Ingress: `thread_mode` option (`parse_update/2`, ingress config,
+  webhook opts). Default `:forum_topics_only` keeps ordinary group replies in
+  thread `0` (only `is_topic_message` keeps its thread); `:telegram_strict`
+  uses `message_thread_id` whenever present; a 1-arity function lets the host
+  normalize. Messages and callback queries share the rule.
+- Ingress: `status` reports `poll_enabled` and `last_error` (set on poll
+  errors and task crashes, cleared on success).
+- Session runtime: `session_opts.inject_conversation_env: false` keeps the raw
+  conversation ID out of agent environments; `priv/reply.sh` no longer needs it.
+- Ingress: direct polling takes a host-local per-bot lock first; a duplicate
+  poller fails to start before calling Telegram. Opt out with `poll_guard: false`.
+- Ingress: optional `callback_namespace` guard; foreign or malformed
+  `<prefix>:<key>:<payload>` callbacks are acked and skipped.
+- Ingress: opt-in `spam_guard` (built-in `SpamGuard` limits or a host fun)
+  skips oversized, high-rate and repeated text before session delivery.
+- Session runtime: optional `session_opts.runtime_events` hook for cold spawn,
+  busy, initializing and failed delivery outcomes.
+- Sender: add the opt-in `emit_sources` allowlist for deterministic objects
+  that send proactive updates to an explicit `conversation_id`. Entries are
+  normalized to strings and agent slot names never match.
+- Sender: opt-in per-source `slot_reply_validators` (fun or MFA); rejections
+  send nothing and show in audit/status. Agent slots can no longer
+  `slot_reply` even when listed in `slot_reply_sources`.
+- Sender: opt-in `chat_action` typing lease for trusted helpers
+  (`chat_action_sources`); the conversation is resolved from the slot binding.
+- Sender: optional `agent_card_guard` host hook rejects unsafe agent-sent
+  cards before any Bot API call; trusted emits and plain text bypass it.
 - Sender: add the host-only `handle_agent_reply/4` callback for immutable turn
   context, keeping delayed replies in their original conversation and parent
   after slot reuse without granting the rebound slot edit authority. The reply
   clamp, redaction, and logical delivery feedback remain on the shared path.
 - Parser: retain bounded voice-file metadata and topic close/reopen service
   events for host-owned transcription and session lifecycle handling.
+- Tests: broaden the product-neutrality guard (importer names, callback
+  prefixes, action names, workspace paths) with labelled failures and an
+  explicit allowlist.
 
 ## 0.6.6 - 2026-09-05
 

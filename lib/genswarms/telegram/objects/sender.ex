@@ -142,8 +142,11 @@ defmodule Genswarms.Telegram.Objects.Sender do
       send_sources: Map.get(config, :send_sources, [binding_authority]),
       progress_sources: Map.get(config, :progress_sources, [binding_authority]),
       typing_sources: Map.get(config, :typing_sources, [binding_authority]),
+      chat_action_sources: Map.get(config, :chat_action_sources, []),
       batch_sources: Map.get(config, :batch_sources, []),
       slot_reply_sources: Map.get(config, :slot_reply_sources, []),
+      emit_sources: normalize_sources(Map.get(config, :emit_sources)),
+      slot_reply_validators: Map.get(config, :slot_reply_validators, %{}),
       agent_surface: normalize_agent_surface(Map.get(config, :agent_surface, :standard)),
       named_surface: normalize_agent_surface(Map.get(config, :named_surface, [])),
       action_grants: normalize_action_grants(Map.get(config, :action_grants, %{})),
@@ -151,9 +154,11 @@ defmodule Genswarms.Telegram.Objects.Sender do
       own_message_window: Map.get(config, :own_message_window, 200),
       own_messages: %{},
       delivery_effects: delivery_effects,
+      agent_card_guard: Map.get(config, :agent_card_guard),
       identity_sink: Map.get(config, :identity_sink, Genswarms.Telegram.IdentitySink.Noop),
       inbound: %{},
       typing: %{},
+      chat_leases: %{},
       owed: %{},
       last_reply_ms: %{},
       last_reply_sig: %{},
@@ -173,7 +178,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
     %{
       actions:
         ~w(reply send send_batch progress typing bind_session unbind_session turn audit slot_reply capabilities examples validate_card stream_text answer_callback answer_web_app answer_inline_query answer_guest_query save_prepared_inline_message save_prepared_keyboard_button get_user_chat_boosts get_business_connection get_managed_bot_token replace_managed_bot_token get_managed_bot_access_settings set_managed_bot_access_settings get_user_personal_chat_messages set_my_commands delete_my_commands get_my_commands set_my_name get_my_name set_my_description get_my_description set_my_short_description get_my_short_description set_my_profile_photo remove_my_profile_photo set_chat_menu_button get_chat_menu_button set_my_default_administrator_rights get_my_default_administrator_rights create_invoice_link answer_shipping_query answer_pre_checkout_query get_my_star_balance get_star_transactions get_available_gifts send_gift gift_premium_subscription get_business_account_star_balance transfer_business_account_stars get_business_account_gifts get_user_gifts get_chat_gifts convert_gift_to_stars upgrade_gift transfer_gift verify_user verify_chat remove_user_verification remove_chat_verification read_business_message delete_business_messages set_business_account_name set_business_account_username set_business_account_bio set_business_account_profile_photo remove_business_account_profile_photo set_business_account_gift_settings approve_suggested_post decline_suggested_post set_passport_data_errors set_game_score get_game_high_scores refund_star_payment edit_user_star_subscription post_story repost_story edit_story delete_story send_card stream_card edit_card edit_message edit_caption edit_media edit_live_location stop_live_location edit_checklist edit_reply_markup stop_poll copy_message copy_messages forward_message forward_messages delete_message delete_messages send_media send_video_note send_live_photo send_sticker send_media_group send_paid_media send_poll send_checklist send_invoice send_game send_location send_venue send_contact send_dice send_chat_action set_reaction send_rich_raw) ++
-          @utility_actions ++ @chat_admin_actions ++ @sticker_actions
+          @utility_actions ++ @chat_admin_actions ++ @sticker_actions ++ ~w(chat_action)
     }
   end
 
@@ -349,7 +354,15 @@ defmodule Genswarms.Telegram.Objects.Sender do
   defp dispatch(from, %{"action" => action} = msg, state) do
     case authorize_action(from, action, msg, state) do
       {:ok, gate} ->
-        dispatch_authorized(from, Map.put(msg, @gate_key, gate), state)
+        case guard_agent_card(from, action, msg, gate, state) do
+          :allow ->
+            dispatch_authorized(from, Map.put(msg, @gate_key, gate), state)
+
+          {:reject, reason} ->
+            reason = {:agent_card_rejected, reason}
+            _ = maybe_effect(state, :action_refused, [from, %{action: action, reason: reason}])
+            {:error, reason, state}
+        end
 
       {:error, :unbound_slot} when action == "reply" ->
         # An agent slot replied but has no session binding: the user's turn
@@ -369,6 +382,28 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp dispatch(_from, _msg, state), do: {:error, :unknown_action, state}
+
+  # Host safety hook for untrusted (bound agent slot) card content. Trusted
+  # named objects and :internal emits never reach it; plain text has no card.
+  # Fails closed: a raise or a non-contract return rejects the card.
+  defp guard_agent_card(from, action, msg, %{caller: :bound_slot}, state)
+       when action in ~w(send_card stream_card edit_card) and
+              is_function(state.agent_card_guard, 3) do
+    card = Map.get(msg, "card")
+    card = if is_map(card), do: Map.put(card, "buttons", card_buttons(msg)), else: card
+    slot = to_string(from)
+    origin = %{action: action, from: from, slot: slot, conversation_id: state.slots[slot]}
+
+    case state.agent_card_guard.(origin, card, state) do
+      :allow -> :allow
+      {:reject, reason} -> {:reject, reason}
+      other -> {:reject, {:invalid_guard_result, other}}
+    end
+  rescue
+    e -> {:reject, {:guard_raised, Exception.message(e)}}
+  end
+
+  defp guard_agent_card(_from, _action, _msg, _gate, _state), do: :allow
 
   defp authorize_action(from, action, msg, state) do
     caller = caller_scope(from, state)
@@ -420,15 +455,21 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp authorize_named_agent_action(from, action, group, msg, state, caller) do
+    emit? = action != "progress" and emitter?(from, state)
+
     direct_sources =
-      case action do
-        "progress" -> state.progress_sources
-        _action -> state.send_sources
+      cond do
+        emit? -> [from]
+        action == "progress" -> state.progress_sources
+        true -> state.send_sources
       end
 
     case direct_target(from, Map.get(msg, "conversation_id") || to_string(from), direct_sources) do
-      {:ok, cid} -> {:ok, %{class: :agent, group: group, caller: caller.kind, target: cid}}
-      {:error, reason} -> {:error, reason}
+      {:ok, cid} ->
+        {:ok, %{class: :agent, group: group, caller: caller.kind, target: cid, emitter: emit?}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -465,6 +506,12 @@ defmodule Genswarms.Telegram.Objects.Sender do
     end
   end
 
+  defp authorize_plumbing_action(from, :chat_action, _msg, state) do
+    if from in state.chat_action_sources,
+      do: {:ok, %{class: :plumbing}},
+      else: {:error, :unauthorized_action}
+  end
+
   defp authorize_plumbing_action(from, :send_batch, _msg, state) do
     if from in state.batch_sources,
       do: {:ok, %{class: :plumbing}},
@@ -472,7 +519,8 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp authorize_plumbing_action(from, :slot_reply, _msg, state) do
-    if from in state.slot_reply_sources,
+    # Agent slots answer through `reply`; slot_reply is for trusted helpers only.
+    if from in state.slot_reply_sources and not agent_like?(to_string(from), state),
       do: {:ok, %{class: :plumbing}},
       else: {:error, :unauthorized_slot_reply}
   end
@@ -498,6 +546,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
   defp dispatch_authorized(from, %{"action" => "unbind_session", "slot" => slot}, state) do
     if from == state.binding_authority do
       slot = to_string(slot)
+      state = stop_chat_lease(slot, state)
       {:ok, %{state | slots: Map.delete(state.slots, slot), turns: Map.delete(state.turns, slot)}}
     else
       {:error, :unauthorized_binding, state}
@@ -546,6 +595,31 @@ defmodule Genswarms.Telegram.Objects.Sender do
       {:ok, start_typing(cid, state)}
     else
       {:error, reason} -> {:error, reason, state}
+    end
+  end
+
+  # Trusted helper typing lease: the conversation always comes from the slot
+  # binding, never from the helper. Refresh reuses the bounded typing ticks.
+  defp dispatch_authorized(_from, %{"action" => "chat_action"} = msg, state) do
+    slot = to_string(Map.get(msg, "slot"))
+
+    cond do
+      Map.has_key?(msg, "conversation_id") ->
+        {:error, :conversation_not_allowed, state}
+
+      Map.get(msg, "state") not in ["start", "stop"] ->
+        {:error, :invalid_chat_action, state}
+
+      not Map.has_key?(state.slots, slot) ->
+        {:error, :unbound_slot, state}
+
+      msg["state"] == "start" ->
+        cid = Map.fetch!(state.slots, slot)
+        state = start_typing(cid, state)
+        {:ok, %{state | chat_leases: Map.put(state.chat_leases, slot, cid)}}
+
+      true ->
+        {:ok, stop_chat_lease(slot, state)}
     end
   end
 
@@ -2757,8 +2831,20 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp send_slot_reply(from, cid, content, state) do
+    validator = Map.get(state.slot_reply_validators, from)
+
     cond do
-      not trusted_slot_reply_content?(from, content) ->
+      validator && not source_approves?(validator, content) ->
+        _ =
+          maybe_effect(state, :action_refused, [
+            from,
+            %{action: "slot_reply", reason: :slot_reply_rejected}
+          ])
+
+        state = record_send(state, cid, %{from: from}, {:error, :slot_reply_rejected})
+        {:error, :invalid_slot_reply, state}
+
+      is_nil(validator) and not trusted_slot_reply_content?(from, content) ->
         {:error, :invalid_slot_reply, state}
 
       Map.get(state.owed, cid, 0) == 0 and answered_recently?(cid, state) ->
@@ -3532,7 +3618,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
     cond do
       targetless_agent_action?(action, group) -> true
       delete_action?(action) -> operator_granted?(from, :message_ops, state)
-      true -> from in state.send_sources
+      true -> from in state.send_sources or emitter?(from, state)
     end
   end
 
@@ -3656,6 +3742,9 @@ defmodule Genswarms.Telegram.Objects.Sender do
           _other -> {:error, :invalid_conversation_id}
         end
 
+      %{emitter: true, target: cid} ->
+        {:ok, cid}
+
       _gate ->
         resolve_target(from, Map.get(msg, "conversation_id"), state, direct_sources)
     end
@@ -3739,6 +3828,18 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp agent_like?(from, state), do: String.starts_with?(from, state.slot_prefix <> "_")
+
+  # Deterministic emitters (`emit_sources`) may supply an explicit
+  # conversation_id. Agent slot identities never qualify, bound or not.
+  defp emitter?(from, state) do
+    from_s = to_string(from)
+
+    from_s in state.emit_sources and not agent_like?(from_s, state) and
+      not Map.has_key?(state.slots, from_s)
+  end
+
+  defp normalize_sources(l) when is_list(l), do: Enum.map(l, &to_string/1)
+  defp normalize_sources(_), do: []
 
   defp prepare_delivery(from, cid, :reply, state) do
     if (agent_slot?(from, state) or agent_like?(to_string(from), state)) and
@@ -3895,6 +3996,19 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
   def validate_reply_tag(_cid, _id, _state), do: nil
 
+  # A configured validator replaces the default checks below, but content must
+  # still be non-empty text: it is delivered with send_text.
+  defp source_approves?(validator, content) do
+    is_binary(content) and String.trim(content) != "" and
+      run_slot_reply_validator(validator, content) in [true, :ok]
+  rescue
+    _ -> false
+  end
+
+  defp run_slot_reply_validator({m, f, a}, content), do: apply(m, f, [content | a])
+  defp run_slot_reply_validator(fun, content) when is_function(fun, 1), do: fun.(content)
+  defp run_slot_reply_validator(_validator, _content), do: false
+
   defp trusted_slot_reply_content?(_from, content) do
     is_binary(content) and String.trim(content) != "" and byte_size(content) <= 500 and
       not String.contains?(content, "tg:")
@@ -3907,6 +4021,16 @@ defmodule Genswarms.Telegram.Objects.Sender do
     end
 
     %{state | typing: Map.put(state.typing, cid, @max_typing_ticks)}
+  end
+
+  # A lease never cancels typing owed to an inbound turn; that ends on reply.
+  defp stop_chat_lease(slot, state) do
+    {cid, leases} = Map.pop(state.chat_leases, slot)
+    state = %{state | chat_leases: leases}
+
+    if cid && Map.get(state.owed, cid, 0) == 0,
+      do: %{state | typing: Map.delete(state.typing, cid)},
+      else: state
   end
 
   defp reply_typing(cid, state) do
