@@ -15,7 +15,7 @@ defmodule Genswarms.Telegram.PollGuardTest do
     PollGuard.release(lock)
   end
 
-  test "the lock frees when its owner dies, even with the socket file left behind" do
+  test "the lock frees when its owner dies (stale socket file off Linux)" do
     ref = ref()
     parent = self()
 
@@ -29,7 +29,6 @@ defmodule Genswarms.Telegram.PollGuardTest do
     assert {:error, {:poll_locked, _}} = PollGuard.acquire(ref)
     Process.exit(owner, :kill)
     Process.sleep(50)
-    assert File.exists?(PollGuard.path(ref))
     assert {:ok, lock} = PollGuard.acquire(ref)
     PollGuard.release(lock)
   end
@@ -77,6 +76,52 @@ defmodule Genswarms.Telegram.PollGuardTest do
     assert a.poll_lock && b.poll_lock
     Ingress.terminate(:shutdown, a)
     Ingress.terminate(:shutdown, b)
+  end
+
+  test "the lock follows the token getUpdates uses, even when client_opts supplies it" do
+    shared = token()
+    cfg = fn -> config(token(), %{client_opts: [token: shared]}) end
+    {:ok, state} = Ingress.init(cfg.())
+    assert {:error, {:poll_locked, _}} = Ingress.init(cfg.())
+    Ingress.terminate(:shutdown, state)
+  end
+
+  test "an old poller's release never frees the lock its replacement holds" do
+    ref = ref()
+    {:ok, {old_socket, _} = old} = PollGuard.acquire(ref)
+    # restart gap: the old socket is closed before release/terminate finishes
+    :gen_tcp.close(old_socket)
+    {:ok, replacement} = PollGuard.acquire(ref)
+    PollGuard.release(old)
+    assert {:error, {:poll_locked, ^ref}} = PollGuard.acquire(ref)
+    PollGuard.release(replacement)
+  end
+
+  # Guaranteed only with Linux abstract sockets; socket-file stale recovery
+  # keeps a narrow documented race (see PollGuard moduledoc).
+  unless match?({:unix, :linux}, :os.type()),
+    do: @tag(skip: "socket-file stale recovery is best-effort off Linux")
+
+  test "concurrent stale-lock recovery lets exactly one poller win" do
+    for _ <- 1..20 do
+      ref = ref()
+      {:ok, {socket, _}} = PollGuard.acquire(ref)
+      # leave a stale socket file behind
+      :gen_tcp.close(socket)
+      parent = self()
+
+      owners =
+        for _ <- 1..8 do
+          spawn(fn ->
+            send(parent, {:acquired, PollGuard.acquire(ref)})
+            Process.sleep(:infinity)
+          end)
+        end
+
+      results = for _ <- owners, do: assert_receive({:acquired, r}, 5_000) && r
+      assert Enum.count(results, &match?({:ok, _}, &1)) == 1
+      Enum.each(owners, &Process.exit(&1, :kill))
+    end
   end
 
   test "poll_guard: false bypasses the lock for custom poller setups" do
