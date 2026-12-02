@@ -609,9 +609,10 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
   defp authorize_plumbing_action(from, :slot_reply, _msg, state) do
     # Agent slots answer through `reply`; slot_reply is for trusted helpers only.
-    if from in state.slot_reply_sources and not agent_like?(to_string(from), state),
-      do: {:ok, %{class: :plumbing}},
-      else: {:error, :unauthorized_slot_reply}
+    if from in state.slot_reply_sources and not agent_like?(to_string(from), state) and
+         not agent_slot?(from, state),
+       do: {:ok, %{class: :plumbing}},
+       else: {:error, :unauthorized_slot_reply}
   end
 
   defp authorize_plumbing_action(from, :audit, _msg, state) do

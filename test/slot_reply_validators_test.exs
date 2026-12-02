@@ -172,4 +172,13 @@ defmodule Genswarms.Telegram.SlotReplyValidatorsTest do
     assert {:reply, _body, _state} = slot_reply(state, :helper, "hello")
     assert Fake.calls(fake) == []
   end
+
+  test "a bound slot with a non-prefixed name cannot slot_reply into another slot" do
+    {fake, state} = state(%{slot_reply_sources: ["worker_0"]})
+    state = %{state | slots: Map.put(state.slots, "worker_0", "tg:555:0")}
+
+    assert {:reply, body, _state} = slot_reply(state, "worker_0", "hello")
+    assert Jason.decode!(body)["error"] == ":unauthorized_slot_reply"
+    assert Fake.calls(fake) == []
+  end
 end
