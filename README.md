@@ -265,45 +265,6 @@ which produces `<prefix>:<key>:<payload>`. Ingress then acks every callback and:
 Default `nil` keeps every callback unchanged. Prefix and key must be non-empty
 and colon-free. Mind Telegram's 64-byte `callback_data` limit when choosing them.
 
-### Agent card guard (host-supplied safety hook)
-
-Some cards carry authority: buttons can stand for workflow confirms, admin
-controls or other callbacks only trusted code should produce. The package does
-not know your card schema, so it does not judge cards itself. Instead the host
-can pass a guard that sees every card or keyboard a bound agent slot tries to
-send:
-
-```elixir
-agent_card_guard: fn origin, card, sender_state ->
-  # origin: %{action: "send_card" | "reply" | "edit_reply_markup" | ...,
-  #           from: slot, slot: "telegram_agent_0", conversation_id: bound_cid,
-  #           reply_markup: the normalized keyboard that will really be sent}
-  # card: the agent's decoded card map, or nil for non-card actions
-  if forged?(origin.reply_markup), do: {:reject, :forged_action}, else: :allow
-end
-```
-
-`{module, fun, extra_args}` also works (called as
-`fun(origin, card, sender_state, ...extra_args)`). Any other non-nil value
-raises when the sender starts.
-
-- Runs for bound agent slots on `send_card` / `stream_card` / `edit_card`, and
-  on any other agent action whose payload carries `buttons` or `reply_markup`
-  (`reply`, `send`, media sends, `edit_message`, `edit_caption`,
-  `edit_reply_markup`, ...). Plain text with no keyboard skips it.
-- Trusted named objects and `:internal` emits are never checked.
-- `origin.reply_markup` is the keyboard after merging `reply_markup`, `buttons`
-  and card buttons. Once allowed, the message is pinned to exactly that
-  keyboard, so no other field can sneak in a different one.
-- `conversation_id` is the slot's bound conversation, never the agent's
-  requested target.
-- A rejection makes no Bot API call, replies `agent_card_rejected` to the
-  caller and reports `action_refused(from, %{action: ..., reason:
-  {:agent_card_rejected, reason}})` on `delivery_effects` for auditing.
-- Fails closed: a raise, throw or exit (`:guard_failed`) or any return other
-  than `:allow` / `{:reject, reason}` rejects the message. Unset (the default)
-  keeps the old behaviour.
-
 ## Object Protocol
 
 Ingress:
@@ -472,6 +433,45 @@ Refused attempts make no Bot API call; they return an error and fire the
 ```elixir
 Sender.new(%{token: token, emit_sources: [:reminders, "status_watcher"]})
 ```
+
+### Agent card guard (host-supplied safety hook)
+
+Some cards carry authority: buttons can stand for workflow confirms, admin
+controls or other callbacks only trusted code should produce. The package does
+not know your card schema, so it does not judge cards itself. Instead the host
+can pass a guard that sees every card or keyboard a bound agent slot tries to
+send:
+
+```elixir
+agent_card_guard: fn origin, card, sender_state ->
+  # origin: %{action: "send_card" | "reply" | "edit_reply_markup" | ...,
+  #           from: slot, slot: "telegram_agent_0", conversation_id: bound_cid,
+  #           reply_markup: the normalized keyboard that will really be sent}
+  # card: the agent's decoded card map, or nil for non-card actions
+  if forged?(origin.reply_markup), do: {:reject, :forged_action}, else: :allow
+end
+```
+
+`{module, fun, extra_args}` also works (called as
+`fun(origin, card, sender_state, ...extra_args)`). Any other non-nil value
+raises when the sender starts.
+
+- Runs for bound agent slots on `send_card` / `stream_card` / `edit_card`, and
+  on any other agent action whose payload carries `buttons` or `reply_markup`
+  (`reply`, `send`, media sends, `edit_message`, `edit_caption`,
+  `edit_reply_markup`, ...). Plain text with no keyboard skips it.
+- Trusted named objects and `:internal` emits are never checked.
+- `origin.reply_markup` is the keyboard after merging `reply_markup`, `buttons`
+  and card buttons. Once allowed, the message is pinned to exactly that
+  keyboard, so no other field can sneak in a different one.
+- `conversation_id` is the slot's bound conversation, never the agent's
+  requested target.
+- A rejection makes no Bot API call, replies `agent_card_rejected` to the
+  caller and reports `action_refused(from, %{action: ..., reason:
+  {:agent_card_rejected, reason}})` on `delivery_effects` for auditing.
+- Fails closed: a raise, throw or exit (`:guard_failed`) or any return other
+  than `:allow` / `{:reject, reason}` rejects the message. Unset (the default)
+  keeps the old behaviour.
 
 ### Trusted `slot_reply` content
 
