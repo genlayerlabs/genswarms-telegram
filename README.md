@@ -566,8 +566,14 @@ queues one reply allowance (FIFO, bounded, expiring), threaded to its message:
 - A `reply` from the slot (or host `handle_agent_reply/4` completion) goes to
   the bound conversation, ignoring any `conversation_id` in the payload, and
   spends the oldest allowance, threaded to that turn's `reply_to_message_id`.
-  A reply that names a queued `reply_to_message_id` itself spends that entry
-  instead (a `nil` parent counts as not set).
+  A reply that names its own `reply_to_message_id` spends that entry instead
+  (a `nil` parent counts as not set). If the named message is not queued (for
+  example a duplicate answer to a message already answered), it may use an
+  unthreaded allowance; otherwise it is suppressed as `:turn_spent` and never
+  spends another message's allowance.
+- A delayed `handle_agent_reply/4` completion for a conversation the slot has
+  since left is delivered to that conversation without touching the new
+  conversation's allowances.
 - Empty or fully redacted replies send nothing and spend nothing.
 - Once the allowances run out, further replies from the slot make no Bot API call:
   they are recorded in `audit` as `{:error, :turn_spent}` and reported via the
@@ -579,6 +585,8 @@ queues one reply allowance (FIFO, bounded, expiring), threaded to its message:
   wake) queues an unthreaded allowance. A `turn` for a different conversation
   drops the queued ones. A repeated `turn` for a message already queued (a
   retried delivery) adds nothing.
+- Entries dropped by the bound or by expiry also give back the owed reply they
+  counted, so typing stops once the remaining turns are answered.
 - Allowances expire after `turn_ttl_ms` (default 600000, 10 minutes; must be
   a positive integer, checked at boot), so a turn the agent never answered
   stops threading later replies to the old message.

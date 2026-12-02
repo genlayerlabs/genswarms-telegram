@@ -674,17 +674,22 @@ defmodule Genswarms.Telegram.Objects.Sender do
       # Overlapping turns in one conversation queue (FIFO, bounded, oldest
       # dropped, expiring after turn_ttl_ms); a turn for another conversation
       # replaces stale parents. A retried turn (same integer parent) is a no-op.
-      queue =
+      # Entries the TTL or the bound drop give back their owed credit.
+      {queue, released} =
         case Map.get(state.turns, slot) do
-          %{cid: ^cid, queue: q} ->
-            q = live_turns(q, now, state)
+          %{cid: ^cid, queue: q0} ->
+            live = live_turns(q0, now, state)
 
-            if is_integer(parent) and List.keymember?(q, parent, 0),
-              do: q,
-              else: Enum.take(q ++ [{parent, now}], -@turn_queue_max)
+            q =
+              if is_integer(parent) and List.keymember?(live, parent, 0),
+                do: live,
+                else: live ++ [{parent, now}]
+
+            kept = Enum.take(q, -@turn_queue_max)
+            {kept, length(q0) - length(live) + length(q) - length(kept)}
 
           _ ->
-            [{parent, now}]
+            {[{parent, now}], 0}
         end
 
       # the turn owes its reply, so the conversation spam window can't hold
@@ -694,6 +699,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
         slot
         |> rebind_chat_lease(cid, state)
         |> owe_once(cid, parent)
+        |> release_owed(cid, released)
         |> then(&flush_held(cid, &1))
 
       {:ok,
@@ -4025,7 +4031,9 @@ defmodule Genswarms.Telegram.Objects.Sender do
     turn = Map.get(state.turns, slot)
 
     cond do
-      is_nil(turn) ->
+      # no turn, or a delayed completion for a chat the slot has left: the
+      # current chat's allowances are not this reply's to spend
+      is_nil(turn) or turn.cid != cid ->
         {:ok, msg, state}
 
       # a reply that sends nothing keeps the allowance; skipping send_text also
@@ -4035,14 +4043,19 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
       true ->
         own = Map.get(msg, "reply_to_message_id")
+        live = live_turns(turn.queue, monotonic_ms(), state)
+        state = release_owed(state, cid, length(turn.queue) - length(live))
 
-        case pop_turn(live_turns(turn.queue, monotonic_ms(), state), own) do
+        case pop_turn(live, own) do
           {parent, rest} ->
             msg = if is_nil(own), do: Map.put(msg, "reply_to_message_id", parent), else: msg
+            # re-note the parent: it may have aged out of the 8-id inbound cache
+            # while queued, and send_text validates the reply tag against it
+            state = note_inbound(state, cid, parent)
             {:ok, msg, %{state | turns: Map.put(state.turns, slot, %{turn | queue: rest})}}
 
           nil ->
-            state = %{state | turns: Map.put(state.turns, slot, %{turn | queue: []})}
+            state = %{state | turns: Map.put(state.turns, slot, %{turn | queue: live})}
             _ = maybe_effect(state, :reply_suppressed, [cid, %{origin: :turn_clamp, from: from}])
             {:drop, record_send(state, cid, nil, {:error, :turn_spent})}
         end
@@ -4057,17 +4070,31 @@ defmodule Genswarms.Telegram.Objects.Sender do
   defp live_turns(queue, now, state),
     do: Enum.filter(queue, fn {_parent, at} -> now - at < state.turn_ttl_ms end)
 
-  # A reply naming a queued parent consumes that entry; otherwise the oldest.
+  # A reply naming a parent consumes that entry, or else an unthreaded one;
+  # never another message's (nil = spent). Unnamed replies take the oldest.
   defp pop_turn(queue, own) do
-    with {:ok, id} <- parse_message_id(own),
-         {{^id, _at}, rest} <- List.keytake(queue, id, 0) do
-      {id, rest}
-    else
-      _ ->
-        case queue do
-          [{parent, _at} | rest] -> {parent, rest}
-          [] -> nil
-        end
+    case parse_message_id(own) do
+      {:ok, id} -> take_turn_entry(queue, id) || take_turn_entry(queue, nil)
+      :error -> take_turn_entry(queue, :oldest)
+    end
+  end
+
+  defp take_turn_entry([{parent, _at} | rest], :oldest), do: {parent, rest}
+  defp take_turn_entry([], :oldest), do: nil
+
+  defp take_turn_entry(queue, id) do
+    case List.keytake(queue, id, 0) do
+      {_entry, rest} -> {id, rest}
+      nil -> nil
+    end
+  end
+
+  defp release_owed(state, _cid, n) when n <= 0, do: state
+
+  defp release_owed(state, cid, n) do
+    case Map.get(state.owed, cid, 0) - n do
+      left when left > 0 -> %{state | owed: Map.put(state.owed, cid, left)}
+      _ -> %{state | owed: Map.delete(state.owed, cid)}
     end
   end
 

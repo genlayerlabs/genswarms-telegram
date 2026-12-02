@@ -315,4 +315,70 @@ defmodule Genswarms.Telegram.SenderTurnClampTest do
     assert "answer" in Enum.map(sends(s), & &1.payload.text)
     refute spent?(s)
   end
+
+  test "claim A: a delayed completion for the old chat does not spend the new chat's allowance",
+       %{state: s} do
+    s =
+      s
+      |> turn(%{"reply_to_message_id" => 1})
+      |> turn(%{"conversation_id" => @other, "reply_to_message_id" => 2})
+
+    {:noreply, s} =
+      Sender.handle_agent_reply(
+        @slot,
+        "late answer for A",
+        %{conversation_id: @cid, reply_to_message_id: 1},
+        s
+      )
+
+    s = reply(s, "answer for B")
+
+    assert [
+             %{conversation_id: @other, payload: %{text: "answer for B"}},
+             %{conversation_id: @cid}
+           ] =
+             sends(s)
+
+    refute spent?(s)
+  end
+
+  test "claim B: a parent still queued stays valid for threading past the inbound cache",
+       %{state: s} do
+    s = Enum.reduce(1..9, s, &turn(&2, %{"reply_to_message_id" => &1})) |> reply("to one")
+
+    assert [1] = parents(s)
+  end
+
+  test "claim C: a reply naming an answered parent does not spend another message's allowance",
+       %{state: s} do
+    s =
+      s
+      |> turn(%{"reply_to_message_id" => 1})
+      |> turn(%{"reply_to_message_id" => 2})
+      |> reply("to one", %{"reply_to_message_id" => 1})
+      |> reply("to one again", %{"reply_to_message_id" => 1})
+      |> reply("to two")
+
+    assert [2, 1] = parents(s)
+    assert spent?(s)
+  end
+
+  test "claim C: a named, unqueued parent may use an unthreaded allowance", %{state: s} do
+    s = s |> turn() |> reply("hi", %{"reply_to_message_id" => 1})
+
+    assert [%{payload: %{text: "hi"}}] = sends(s)
+  end
+
+  test "claim D: entries dropped by the bound or the TTL release their owed credit", %{state: s} do
+    s = Enum.reduce(1..21, s, &turn(&2, %{"reply_to_message_id" => &1}))
+    assert s.owed[@cid] == 20
+
+    s = Enum.reduce(1..20, s, &reply(&2, "answer #{&1}"))
+    refute Map.has_key?(s.owed, @cid)
+
+    s = boot(%{turn_ttl_ms: 1}) |> turn(%{"reply_to_message_id" => 1})
+    Process.sleep(5)
+    s = turn(s, %{"reply_to_message_id" => 2})
+    assert s.owed[@cid] == 1
+  end
 end
