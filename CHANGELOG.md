@@ -13,8 +13,10 @@
   errors and task crashes, cleared on success).
 - Session runtime: `session_opts.inject_conversation_env: false` keeps the raw
   conversation ID out of agent environments; `priv/reply.sh` no longer needs it.
-- Ingress: direct polling takes a host-local per-bot lock first; a duplicate
-  poller fails to start before calling Telegram. Opt out with `poll_guard: false`.
+- Ingress: direct polling takes a host-local per-token lock first; a duplicate
+  poller fails to start before calling Telegram. Lock environment errors (bad
+  temp dir, socket path too long) fail open: logged, polling continues unguarded.
+  Opt out with `poll_guard: false`.
 - Ingress: optional `callback_namespace` guard; foreign or malformed
   `<prefix>:<key>:<payload>` callbacks are acked and skipped.
 - Ingress: opt-in `spam_guard` (built-in `SpamGuard` limits or a host fun)
