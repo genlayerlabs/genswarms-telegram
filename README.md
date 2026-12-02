@@ -439,6 +439,15 @@ raise, rejects: nothing is sent, the caller gets `:invalid_slot_reply`, the
 host's `action_refused` effect fires with `reason: :slot_reply_rejected`, and
 the rejection is recorded in the delivery audit and dashboard status.
 
+### Typing leases for trusted helpers
+
+Trusted helpers listed in `chat_action_sources` (default: none) can hold the
+typing indicator for a bound slot while they work:
+`{"action":"chat_action","slot":"telegram_agent_0","state":"start"}` /
+`"state":"stop"`. The conversation comes from the slot binding; a message that
+names `conversation_id` is refused. Typing refreshes every 4s and ends on stop,
+reply, unbind, or after 15 refreshes.
+
 Structured card usage is documented in [`docs/telegram-cards.md`](docs/telegram-cards.md).
 Example sender payloads are available in [`examples/card_actions.exs`](examples/card_actions.exs).
 
