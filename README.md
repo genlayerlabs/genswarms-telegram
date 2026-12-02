@@ -492,6 +492,29 @@ Refused attempts make no Bot API call; they return an error and fire the
 Sender.new(%{token: token, emit_sources: [:reminders, "status_watcher"]})
 ```
 
+### Delivery feedback for tracked sends
+
+A trusted object that needs the Telegram `message_id` (e.g. to edit a status
+card later) adds an opaque `track` to `send` or `emit`:
+
+```json
+{"action":"emit","conversation_id":"tg:123:0","text":"Current status","track":{"kind":"status","id":"abc"}}
+```
+
+On success the sender messages the requester back:
+
+```json
+{"action":"delivery_sent","track":{"kind":"status","id":"abc"},"conversation_id":"tg:123:0","message_id":789,"kind":"text","status":"sent"}
+```
+
+- `track` must be a JSON object or string, at most 512 bytes encoded;
+  anything else is refused with `:invalid_track` before any Bot API call.
+- Feedback goes only to the requesting object, never to agent slots or
+  internal jobs, and only when Telegram returned a `message_id` (for chunked
+  text, the last chunk's). `kind` is `text`, `photo` or `card`.
+- Untracked sends, refused sources and failed sends get no feedback; failures
+  stay in the `audit` trail and the delivery hooks.
+
 ### Trusted `slot_reply` content
 
 `slot_reply` lets a trusted helper object answer for an agent slot without
