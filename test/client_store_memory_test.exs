@@ -801,6 +801,105 @@ defmodule Genswarms.Telegram.ClientStoreMemoryTest do
     Process.delete(:genswarms_telegram_test_parent)
   end
 
+  # End to end with the default protocol: Ingress -> SessionRuntime.Default
+  # (turn over the stubbed ObjectServer) -> Sender, agent replies afterwards.
+  describe "default turn protocol end to end" do
+    setup %{dir: dir} do
+      Process.put(:genswarms_telegram_test_parent, self())
+      Process.put(:genswarms_telegram_send_task_return, :ok)
+      {:ok, fake} = Fake.start_link()
+
+      ingress =
+        Genswarms.Telegram.Objects.Ingress.new(%{
+          client: Fake,
+          client_opts: [fake: fake],
+          store: FileStore,
+          bot_ref: "bot-e2e-#{System.unique_integer([:positive])}",
+          fail_open_without_username?: true,
+          memory_policy: :none,
+          inject_sources: [:tester],
+          wake_sources: [:ops],
+          session_opts: %{swarm_name: "e2e", workspace_root: dir}
+        })
+
+      on_exit(fn -> Process.delete(:genswarms_telegram_send_task_return) end)
+      {:ok, ingress: ingress, sender: Genswarms.Telegram.Objects.Sender.new(%{dry_run: true})}
+    end
+
+    test "two user messages before the answer get two replies, each threaded", ctx do
+      sender =
+        ctx.sender
+        |> e2e_inbound(ctx.ingress, :tester, e2e_update(1, 456))
+        |> e2e_inbound(ctx.ingress, :tester, e2e_update(2, 457))
+        |> e2e_agent_reply("a1")
+        |> e2e_agent_reply("a2")
+
+      assert e2e_threads(sender) == [{"a1", 456}, {"a2", 457}]
+    end
+
+    test "an agent_wake mid-turn neither steals nor unthreads the user reply", ctx do
+      wake = %{"action" => "agent_wake", "conversation_id" => "tg:123:0", "prompt" => "nudge"}
+
+      sender =
+        ctx.sender
+        |> e2e_inbound(ctx.ingress, :tester, e2e_update(1, 456))
+        |> e2e_inbound(ctx.ingress, :ops, wake)
+        |> e2e_agent_reply("user answer")
+        |> e2e_agent_reply("wake answer")
+
+      assert e2e_threads(sender) == [{"user answer", 456}, {"wake answer", nil}]
+    end
+  end
+
+  defp e2e_update(update_id, message_id) do
+    msg = %{
+      "message_id" => message_id,
+      "chat" => %{"id" => 123, "type" => "private"},
+      "from" => %{"id" => 7},
+      "text" => "msg #{message_id}"
+    }
+
+    %{"action" => "inject_update", "update" => %{"update_id" => update_id, "message" => msg}}
+  end
+
+  # Runs one ingress call and forwards every control message it sent the
+  # sender (unbind/turn), in order, before the agent gets to answer.
+  defp e2e_inbound(sender, ingress, from, msg) do
+    Genswarms.Telegram.Objects.Ingress.handle_message(from, msg, ingress)
+    assert_receive {:agent_send_task, "e2e", _slot, _text}
+    e2e_forward(sender)
+  end
+
+  defp e2e_forward(sender) do
+    receive do
+      {:object_delivery, "e2e", :telegram_sender, from, payload} ->
+        {:noreply, sender} =
+          Genswarms.Telegram.Objects.Sender.handle_message(from, payload, sender)
+
+        e2e_forward(sender)
+    after
+      0 -> sender
+    end
+  end
+
+  defp e2e_agent_reply(sender, text) do
+    {:noreply, sender} =
+      Genswarms.Telegram.Objects.Sender.handle_message(
+        :telegram_agent_0,
+        %{"action" => "reply", "text" => text},
+        sender
+      )
+
+    sender
+  end
+
+  defp e2e_threads(sender) do
+    sender.sent
+    |> Enum.filter(&is_map(&1.payload))
+    |> Enum.reverse()
+    |> Enum.map(&{&1.payload.text, get_in(&1.payload, [:reply_parameters, :message_id])})
+  end
+
   test "default session runtime reports missing GenSwarms delivery configuration" do
     session = %{slot: :telegram_agent_0, conversation_id: "tg:1:0"}
 
