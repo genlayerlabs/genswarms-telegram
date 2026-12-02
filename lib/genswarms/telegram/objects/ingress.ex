@@ -39,10 +39,11 @@ defmodule Genswarms.Telegram.Objects.Ingress do
     {:ok, state}
   end
 
-  # Key on the token's fingerprint (one consumer per token), not the
-  # configurable bot_ref; bot_ref only when no token resolves.
-  defp poll_lock_key(%{token: token, bot_ref: bot_ref}) do
-    if is_binary(token) and token != "", do: BotRef.from_token(token), else: bot_ref
+  # Key on the fingerprint of the token getUpdates will actually use (client_opts
+  # may override the configured one); bot_ref only when no token resolves.
+  defp poll_lock_key(state) do
+    token = Keyword.get(client_opts(state), :token)
+    if is_binary(token) and token != "", do: BotRef.from_token(token), else: state.bot_ref
   end
 
   def terminate(_reason, %{poll_lock: lock}) when lock != nil, do: PollGuard.release(lock)

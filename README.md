@@ -140,9 +140,9 @@ release checks with disposable credentials, because `getUpdates` is single-consu
 per bot token.
 
 With `poll_enabled: true`, `Ingress.init/1` first takes a host-local lock per
-bot token (a Unix-domain socket under the system temp dir, named by a hash of
-the token's fingerprint, or of `bot_ref` when no token resolves; never the raw
-token). A second ingress polling the same token on the same host fails to start
+bot token (a Unix-domain socket, abstract on Linux and a file under the system
+temp dir elsewhere, named by a hash of the fingerprint of the token `getUpdates`
+uses, or of `bot_ref` when no token resolves; never the raw token). A second ingress polling the same token on the same host fails to start
 with `{:error, {:poll_locked, key}}` before its first poll. The lock is released
 in `terminate/2`, and by the OS if the owner dies. Any other lock error (temp dir
 not writable, socket path too long) is logged and polling continues without the
