@@ -124,7 +124,9 @@ Ingress state carries two extra fields for whoever operates the poll loop:
 `last_poll_ok_ms` (timestamp of the last poll that finished without error)
 and `conflict_count` (bumped only on a `getUpdates` 409, never on other poll
 failures). Both surface in `{"action":"status"}` alongside the existing
-`poll_failures`.
+`poll_failures`, plus `poll_enabled` (`false` means polling is off, not
+unhealthy) and `last_error` (inspected reason of the latest poll error or poll
+task crash; `nil` again after the next successful poll).
 
 A host can also inject `poll_health_sink` — a 1-arity fun in ingress config,
 called after every poll result (success and failure alike) with

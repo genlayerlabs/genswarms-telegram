@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Ingress: `status` reports `poll_enabled` and `last_error` (set on poll
+  errors and task crashes, cleared on success).
 - Sender: add the host-only `handle_agent_reply/4` callback for immutable turn
   context, keeping delayed replies in their original conversation and parent
   after slot reuse without granting the rebound slot edit authority. The reply
