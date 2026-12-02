@@ -214,4 +214,37 @@ defmodule Genswarms.Telegram.SenderChatActionLeaseTest do
     assert state.chat_leases == %{@slot => @cid}
     assert Map.has_key?(state.typing, @cid)
   end
+
+  test "under a turn binding, helper stop cancels typing and no ticks follow" do
+    {fake, state} = boot()
+
+    {:noreply, state} =
+      Sender.handle_message(
+        :telegram_ingress,
+        %{"action" => "turn", "slot" => @slot, "conversation_id" => @cid},
+        state
+      )
+
+    {:noreply, state} = lease(:helper, "start", state)
+    {:noreply, state} = lease(:helper, "stop", state)
+    refute Map.has_key?(state.typing, @cid)
+
+    {:noreply, _state} = Sender.handle_info({:typing, @cid}, state)
+    assert methods(fake) == [:send_chat_action]
+  end
+
+  test "helper stop does not cancel typing started by ingress" do
+    {_fake, state} = boot()
+
+    {:noreply, state} =
+      Sender.handle_message(
+        :telegram_ingress,
+        %{"action" => "typing", "conversation_id" => @cid, "message_id" => 9},
+        state
+      )
+
+    {:noreply, state} = lease(:helper, "start", state)
+    {:noreply, state} = lease(:helper, "stop", state)
+    assert Map.has_key?(state.typing, @cid)
+  end
 end
