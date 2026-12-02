@@ -4542,6 +4542,9 @@ defmodule Genswarms.Telegram.Objects.Sender do
     end
   end
 
+  # rate limiting off: record nothing, or `window` grows by one entry per send
+  defp throttle(%{rate_per_sec: rate} = state) when rate <= 0, do: state
+
   defp throttle(state) do
     now = monotonic_ms()
 
