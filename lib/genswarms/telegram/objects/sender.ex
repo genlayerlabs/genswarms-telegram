@@ -290,10 +290,18 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
   # Only the latest timer per conversation may tick; a timer left over from a
   # stopped-and-restarted typing loop is ignored.
+  # Typing already ended (reply/stop/unbind): drop the ref so it can't leak.
   def handle_info({:typing, cid, ref}, state) do
-    if Map.get(state.typing_refs, cid) == ref,
-      do: handle_info({:typing, cid}, state),
-      else: {:noreply, state}
+    cond do
+      not Map.has_key?(state.typing, cid) ->
+        {:noreply, %{state | typing_refs: Map.delete(state.typing_refs, cid)}}
+
+      Map.get(state.typing_refs, cid) == ref ->
+        handle_info({:typing, cid}, state)
+
+      true ->
+        {:noreply, state}
+    end
   end
 
   def handle_info({:typing, cid}, state) do
