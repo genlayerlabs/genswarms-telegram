@@ -235,6 +235,31 @@ defmodule Genswarms.Telegram.IngressSpamGuardTest do
     assert delivered?("retry me")
   end
 
+  test "repeat limit above the fixed entry cap is still enforced" do
+    alias Genswarms.Telegram.SpamGuard
+    cfg = %{max_per_min: 0, max_repeat: 101, max_chars: 0}
+
+    results =
+      Enum.map_reduce(1..102, %{}, fn _, acc ->
+        case SpamGuard.eval(acc, "k", "same", 1_000, cfg) do
+          {:pass, m} -> {:pass, m}
+          {:skip, r, m} -> {r, m}
+        end
+      end)
+      |> elem(0)
+
+    assert Enum.count(results, &(&1 == :pass)) == 101
+    assert List.last(results) == "repeat"
+  end
+
+  test "rate and repeat limits above 1000 raise at boot", %{fake: fake} do
+    for bad <- [%{max_per_min: 1_001}, %{max_repeat: 1_001}] do
+      assert_raise ArgumentError, fn -> ingress(fake, %{spam_guard: bad}) end
+    end
+
+    assert ingress(fake, %{spam_guard: %{max_repeat: 1_000}}).spam_guard.max_repeat == 1_000
+  end
+
   test "buckets store hashes and stay bounded" do
     alias Genswarms.Telegram.SpamGuard
     long = String.duplicate("y", 2_000)
