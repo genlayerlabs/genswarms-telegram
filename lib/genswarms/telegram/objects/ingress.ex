@@ -4,29 +4,49 @@ defmodule Genswarms.Telegram.Objects.Ingress do
   """
 
   alias Genswarms.Telegram.{Adapter, Addressing, Client, ConversationId, Parser, Poller}
+  alias Genswarms.Telegram.{BotRef, PollGuard}
   alias Genswarms.Telegram.SpamGuard
   require Logger
 
   def init(config \\ %{}) do
     state = new(config)
+    guard? = state.poll_enabled and Map.get(config, :poll_guard, true)
 
-    # Direct getUpdates polling is single-consumer per bot: fail closed before
-    # the first poll when another local poller holds the lock.
-    if state.poll_enabled and Map.get(config, :poll_guard, true) do
-      case Genswarms.Telegram.PollGuard.acquire(state.bot_ref) do
-        {:ok, lock} ->
-          Process.send_after(self(), :poll, 0)
-          {:ok, %{state | poll_lock: lock}}
+    # Direct getUpdates polling is single-consumer per bot: refuse to start
+    # when another local poller holds the lock. Any other lock error (bad tmp
+    # dir, path too long) fails OPEN so an environment problem never stops
+    # polling for existing deployments.
+    case if(guard?, do: PollGuard.acquire(poll_lock_key(state)), else: {:ok, nil}) do
+      {:error, {:poll_locked, _} = reason} ->
+        Logger.error("telegram ingress: not polling, #{inspect(reason)}")
+        {:error, reason}
 
-        {:error, reason} ->
-          Logger.error("telegram ingress: not polling, #{inspect(reason)}")
-          {:stop, reason}
-      end
-    else
-      if state.poll_enabled, do: Process.send_after(self(), :poll, 0)
-      {:ok, state}
+      {:error, reason} ->
+        Logger.error(
+          "telegram ingress: poll lock unavailable (#{inspect(reason)}); " <>
+            "polling WITHOUT the singleton guard"
+        )
+
+        start_polling(state)
+
+      {:ok, lock} ->
+        start_polling(%{state | poll_lock: lock})
     end
   end
+
+  defp start_polling(state) do
+    if state.poll_enabled, do: Process.send_after(self(), :poll, 0)
+    {:ok, state}
+  end
+
+  # Key on the token's fingerprint (one consumer per token), not the
+  # configurable bot_ref; bot_ref only when no token resolves.
+  defp poll_lock_key(%{token: token, bot_ref: bot_ref}) do
+    if is_binary(token) and token != "", do: BotRef.from_token(token), else: bot_ref
+  end
+
+  def terminate(_reason, %{poll_lock: lock}) when lock != nil, do: PollGuard.release(lock)
+  def terminate(_reason, _state), do: :ok
 
   def new(config \\ %{}) do
     token = Genswarms.Telegram.BotRef.resolve_token(config)

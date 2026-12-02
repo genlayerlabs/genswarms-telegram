@@ -41,50 +41,57 @@ defmodule Genswarms.Telegram.PollGuardTest do
     refute path =~ "SECRET"
   end
 
-  defmodule NoCallClient do
-    def request(method, _params, opts) do
-      send(Keyword.fetch!(opts, :parent), {:telegram_called, method})
-      {:ok, []}
-    end
+  defp token, do: "#{System.unique_integer([:positive])}:tok"
+  defp key(token), do: Genswarms.Telegram.BotRef.from_token(token)
+
+  defp config(token, extra \\ %{}) do
+    Map.merge(%{bot_token: token, bot_ref: ref(), poll_enabled: true}, extra)
   end
 
-  defp config(ref, extra) do
-    Map.merge(
-      %{
-        bot_token: "t",
-        bot_ref: ref,
-        client: NoCallClient,
-        client_opts: [parent: self()],
-        poll_enabled: true
-      },
-      extra
-    )
-  end
-
-  test "first direct poller starts; a second for the same bot fails before calling Telegram" do
-    ref = ref()
-    assert {:ok, state} = Ingress.init(config(ref, %{}))
+  test "first direct poller starts; a second for the same token never schedules a poll" do
+    token = token()
+    assert {:ok, state} = Ingress.init(config(token))
     assert state.poll_lock
     assert_receive :poll
 
-    assert {:stop, {:poll_locked, ^ref}} = Ingress.init(config(ref, %{}))
-    refute_received {:telegram_called, _}
-    PollGuard.release(state.poll_lock)
+    assert {:error, {:poll_locked, _}} = Ingress.init(config(token))
+    refute_receive :poll, 50
+
+    # terminate/2 releases the lock, so a fresh poller can start
+    assert :ok = Ingress.terminate(:shutdown, state)
+    assert {:ok, state} = Ingress.init(config(token))
+    Ingress.terminate(:shutdown, state)
+  end
+
+  test "the lock follows the token: same token with different bot_refs is refused" do
+    token = token()
+    {:ok, state} = Ingress.init(config(token, %{bot_ref: ref()}))
+    assert {:error, {:poll_locked, _}} = Ingress.init(config(token, %{bot_ref: ref()}))
+    Ingress.terminate(:shutdown, state)
+  end
+
+  test "different tokens sharing a bot_ref do not block each other" do
+    ref = ref()
+    {:ok, a} = Ingress.init(config(token(), %{bot_ref: ref}))
+    {:ok, b} = Ingress.init(config(token(), %{bot_ref: ref}))
+    assert a.poll_lock && b.poll_lock
+    Ingress.terminate(:shutdown, a)
+    Ingress.terminate(:shutdown, b)
   end
 
   test "poll_guard: false bypasses the lock for custom poller setups" do
-    ref = ref()
-    {:ok, lock} = PollGuard.acquire(ref)
-    assert {:ok, %{poll_lock: nil}} = Ingress.init(config(ref, %{poll_guard: false}))
+    token = token()
+    {:ok, lock} = PollGuard.acquire(key(token))
+    assert {:ok, %{poll_lock: nil}} = Ingress.init(config(token, %{poll_guard: false}))
     PollGuard.release(lock)
   end
 
   test "poll_enabled: false takes no lock and still accepts inject_update" do
-    ref = ref()
-    {:ok, lock} = PollGuard.acquire(ref)
+    token = token()
+    {:ok, lock} = PollGuard.acquire(key(token))
 
     assert {:ok, state} =
-             Ingress.init(config(ref, %{poll_enabled: false, inject_sources: [:test]}))
+             Ingress.init(config(token, %{poll_enabled: false, inject_sources: [:test]}))
 
     assert state.poll_lock == nil
 
@@ -99,5 +106,32 @@ defmodule Genswarms.Telegram.PollGuardTest do
 
     refute Jason.decode!(body)["error"] == ":unauthorized_inject"
     PollGuard.release(lock)
+  end
+end
+
+defmodule Genswarms.Telegram.PollGuardFailOpenTest do
+  # mutates TMPDIR, so not async
+  use ExUnit.Case, async: false
+
+  alias Genswarms.Telegram.Objects.Ingress
+
+  setup do
+    old = System.get_env("TMPDIR")
+    long = Path.join(System.tmp_dir!(), String.duplicate("d", 120))
+    File.mkdir_p!(long)
+
+    on_exit(fn ->
+      if old, do: System.put_env("TMPDIR", old), else: System.delete_env("TMPDIR")
+      File.rm_rf(long)
+    end)
+
+    System.put_env("TMPDIR", long)
+    :ok
+  end
+
+  test "a lock environment error (socket path too long) fails open and still polls" do
+    config = %{bot_token: "#{System.unique_integer([:positive])}:t", poll_enabled: true}
+    assert {:ok, %{poll_lock: nil}} = Ingress.init(config)
+    assert_receive :poll
   end
 end

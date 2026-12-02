@@ -33,8 +33,8 @@ defmodule Genswarms.Telegram.PollGuard do
 
       {:error, :eaddrinuse} when retries > 0 ->
         if stale?(path) do
-          # ponytail: two processes clearing the same stale file at the exact same
-          # moment can race; only reachable right after a crash, Telegram's 409 backstops it
+          # Two processes clearing the same stale file at the same instant can
+          # race; only reachable right after a crash, and Telegram's 409 backstops it.
           File.rm(path)
           acquire(bot_ref, path, retries - 1)
         else

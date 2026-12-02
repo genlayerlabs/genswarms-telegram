@@ -59,7 +59,7 @@
       "poll_guard": {
         "type": "boolean",
         "default": true,
-        "description": "With poll_enabled, take a host-local lock per bot before polling; a second poller fails to start. false for custom poller setups."
+        "description": "With poll_enabled, take a host-local lock per bot token before polling; a second poller fails to start. false for custom poller setups."
       },
       "poll_interval_ms": { "type": "integer", "default": 1500, "x-mutable": true },
       "poll_timeout_s": { "type": "integer", "default": 25, "x-mutable": true },
