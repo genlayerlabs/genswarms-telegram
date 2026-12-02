@@ -1669,12 +1669,14 @@ defmodule Genswarms.Telegram.Card do
 
   defp item_text(item) when is_binary(item), do: item
   defp item_text(item) when is_map(item), do: get_item(item, :text) || ""
+  defp item_text(item) when is_list(item), do: item
   defp item_text(item), do: to_string(item)
 
   defp get_item(map, key) when is_map(map), do: Map.get(map, key) || Map.get(map, to_string(key))
   defp get_item(_map, _key), do: nil
 
   defp get(map, key) when is_map(map), do: Map.get(map, key) || Map.get(map, to_string(key))
+  defp get(_map, _key), do: nil
 
   defp required_title?(opts) when is_map(opts),
     do: Map.get(opts, :require_title?, false) or Map.get(opts, :title_required?, false)
