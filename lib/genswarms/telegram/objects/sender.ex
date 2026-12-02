@@ -162,6 +162,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
       inbound: %{},
       typing: %{},
       chat_leases: %{},
+      ingress_typing: MapSet.new(),
       owed: %{},
       last_reply_ms: %{},
       last_reply_sig: %{},
@@ -297,6 +298,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
            | typing: Map.delete(state.typing, cid),
              owed: Map.delete(state.owed, cid),
              chat_leases: drop_leases_for(state.chat_leases, cid),
+             ingress_typing: MapSet.delete(state.ingress_typing, cid),
              last_reply_ms: Map.delete(state.last_reply_ms, cid),
              last_reply_sig: Map.delete(state.last_reply_sig, cid)
          }}
@@ -680,6 +682,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
           state
         end
 
+      state = %{state | ingress_typing: MapSet.put(state.ingress_typing, cid)}
       {:ok, start_typing(cid, state)}
     else
       {:error, reason} -> {:error, reason, state}
@@ -4218,12 +4221,13 @@ defmodule Genswarms.Telegram.Objects.Sender do
     %{state | typing: Map.put(state.typing, cid, @max_typing_ticks)}
   end
 
-  # A lease never cancels typing owed to an inbound turn; that ends on reply.
+  # A lease never cancels typing started by an inbound `typing`; that ends on
+  # reply. A `turn` alone owes a reply but starts no typing, so it does not count.
   defp stop_chat_lease(slot, state) do
     {cid, leases} = Map.pop(state.chat_leases, slot)
     state = %{state | chat_leases: leases}
 
-    if cid && Map.get(state.owed, cid, 0) == 0,
+    if cid && not MapSet.member?(state.ingress_typing, cid),
       do: %{state | typing: Map.delete(state.typing, cid)},
       else: state
   end
@@ -4245,7 +4249,12 @@ defmodule Genswarms.Telegram.Objects.Sender do
     if owed > 0 do
       keep_typing(cid, %{state | owed: Map.put(state.owed, cid, owed)})
     else
-      %{state | typing: Map.delete(state.typing, cid), owed: Map.delete(state.owed, cid)}
+      %{
+        state
+        | typing: Map.delete(state.typing, cid),
+          owed: Map.delete(state.owed, cid),
+          ingress_typing: MapSet.delete(state.ingress_typing, cid)
+      }
     end
   end
 
