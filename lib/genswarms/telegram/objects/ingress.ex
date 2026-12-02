@@ -356,7 +356,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
     else
       result =
         case Parser.parse_update(update, thread_mode: state.thread_mode) do
-          {:ok, event} -> handle_event_with_effects(event, state)
+          {:ok, event} -> guard_callback_namespace(event, state)
           :ignore -> {:ok, %{ok: true, ignored: true}, state}
           {:error, reason} -> {:error, reason, state}
         end
@@ -364,6 +364,30 @@ defmodule Genswarms.Telegram.Objects.Ingress do
       mark_processed(result, state, update_id)
     end
   end
+
+  # Runs before any host hook: foreign/malformed namespaced callbacks are
+  # acked and skipped; matching ones continue with the namespace stripped.
+  defp guard_callback_namespace(%{type: :callback} = event, state) do
+    case Genswarms.Telegram.CallbackNamespace.classify(
+           Map.get(event, :data),
+           state.callback_namespace
+         ) do
+      {:ok, data} ->
+        handle_event_with_effects(Map.put(event, :data, data), state)
+
+      bad ->
+        _ =
+          Client.answer_callback_query(
+            state.client,
+            %{callback_query_id: event.callback_query_id},
+            client_opts(state)
+          )
+
+        skip_event(event, "#{bad}_callback_namespace", state)
+    end
+  end
+
+  defp guard_callback_namespace(event, state), do: handle_event_with_effects(event, state)
 
   defp handle_event_with_effects(event, state) do
     meta = ingress_meta(state)
@@ -410,15 +434,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
   defp handle_event(%{type: :callback, callback_query_id: id} = event, state) do
     _ = Client.answer_callback_query(state.client, %{callback_query_id: id}, client_opts(state))
     _ = maybe_upsert_identity(state, event)
-
-    case Genswarms.Telegram.CallbackNamespace.classify(
-           Map.get(event, :data),
-           state.callback_namespace
-         ) do
-      {:ok, data} -> route_command(:callback, Map.put(event, :data, data), state)
-      :foreign -> skip_event(event, "foreign_callback_namespace", state)
-      :malformed -> skip_event(event, "malformed_callback_namespace", state)
-    end
+    route_command(:callback, event, state)
   end
 
   defp handle_event(%{type: :non_text} = event, state) do
@@ -705,7 +721,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
     # queue is not stuck — but `poll_failures` is the health signal the host
     # reads through `notify_health_sink/1`, and silently absorbing crashes here
     # would zero the one counter that makes this class of fault visible.
-    status = if Map.get(state, :crashed_updates, 0) > 0, do: {:error, :update_crashed}, else: status
+    status =
+      if Map.get(state, :crashed_updates, 0) > 0, do: {:error, :update_crashed}, else: status
 
     state =
       if status == :ok do
