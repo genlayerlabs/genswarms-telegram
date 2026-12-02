@@ -323,6 +323,13 @@ Configure `send_sources`, `progress_sources`, `typing_sources`, `batch_sources`,
 and `slot_reply_sources` when non-ingress objects need to target Telegram
 conversations directly.
 
+Trusted helpers listed in `chat_action_sources` (default: none) can hold the
+typing indicator for a bound slot while they work:
+`{"action":"chat_action","slot":"telegram_agent_0","state":"start"}` /
+`"state":"stop"`. The conversation comes from the slot binding; a message that
+names `conversation_id` is refused. Typing refreshes every 4s and ends on stop,
+reply, unbind, or after 15 refreshes.
+
 Structured card usage is documented in [`docs/telegram-cards.md`](docs/telegram-cards.md).
 Example sender payloads are available in [`examples/card_actions.exs`](examples/card_actions.exs).
 
