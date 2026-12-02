@@ -105,11 +105,27 @@ defmodule Genswarms.Telegram.NeutralityTest do
     end
   end
 
-  defp scan do
+  test "scan covers shipped swarm metadata and the importer skill guide" do
+    scanned = Enum.map(scanned_files(), &Path.relative_to(&1, @root))
+
+    for path <- [
+          "swarmidx.json",
+          "swarm-object.json",
+          ".claude/skills/genswarms-telegram-use/SKILL.md"
+        ] do
+      assert path in scanned, "expected #{path} to be scanned"
+    end
+  end
+
+  defp scanned_files do
     @scan_patterns
     |> Enum.flat_map(&Path.wildcard(Path.join(@root, &1)))
     |> Enum.uniq()
     |> Enum.reject(&File.dir?/1)
+  end
+
+  defp scan do
+    scanned_files()
     |> Enum.flat_map(fn path ->
       rel_path = Path.relative_to(path, @root)
 
