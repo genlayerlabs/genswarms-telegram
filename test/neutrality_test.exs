@@ -20,7 +20,10 @@ defmodule Genswarms.Telegram.NeutralityTest do
     "docs/**/*",
     "mix.exs",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "swarmidx.json",
+    "swarm-object.json",
+    ".claude/skills/**/SKILL.md"
   ]
 
   # {label, regex}. Labels name the term in failure messages and allowlist entries.
@@ -32,8 +35,8 @@ defmodule Genswarms.Telegram.NeutralityTest do
     {"micromarkets", ~r/\bmicro[ _-]?markets?\b/i},
     {"genmochi", ~r/\bgen_?mochi/i},
     # Importer callback-data prefixes ("mm:claim", "gg:del:42").
-    {"mm: callback prefix", ~r/["'`]mm:[a-z_]/},
-    {"gg: callback prefix", ~r/["'`]gg:[a-z_]/},
+    {"mm: callback prefix", ~r/(?<=["'`])mm:(?=[a-z_])/},
+    {"gg: callback prefix", ~r/(?<=["'`])gg:(?=[a-z_])/},
     # Importer-specific action names.
     {"treasury action", ~r/\btr(setup|view|list|claim|withdraw|payout|transfer|accept)\b/},
     {"evidence_start action", ~r/\bevidence_start\b/},
@@ -52,18 +55,18 @@ defmodule Genswarms.Telegram.NeutralityTest do
     hits = scan()
 
     {allowed, failures} =
-      Enum.split_with(hits, fn {path, _line, label, _text} -> allowed?(path, label) end)
+      Enum.split_with(hits, fn {path, _line, label, _term, _text} -> allowed?(path, label) end)
 
     assert failures == [],
            "Importer-specific references found in shipped files " <>
              "(remove them, or add an explicit @allowlist entry):\n" <>
-             Enum.map_join(failures, "\n", fn {path, line, label, text} ->
-               "#{path}:#{line}: [#{label}] #{text}"
+             Enum.map_join(failures, "\n", fn {path, line, label, term, text} ->
+               "#{path}:#{line}: [#{label}] matched #{inspect(term)}: #{text}"
              end)
 
     stale =
       Enum.reject(@allowlist, fn {path, label, _reason} ->
-        Enum.any?(allowed, &match?({^path, _, ^label, _}, &1))
+        Enum.any?(allowed, &match?({^path, _, ^label, _, _}, &1))
       end)
 
     assert stale == [], "Stale @allowlist entries (nothing matches): #{inspect(stale)}"
@@ -114,14 +117,16 @@ defmodule Genswarms.Telegram.NeutralityTest do
       |> File.stream!([], :line)
       |> Stream.with_index(1)
       |> Enum.flat_map(fn {line, line_number} ->
-        for label <- matching_labels(line),
-            do: {rel_path, line_number, label, String.trim(line)}
+        for {label, term} <- matching_labels(line),
+            do: {rel_path, line_number, label, term, String.trim(line)}
       end)
     end)
   end
 
   defp matching_labels(text) do
-    for {label, regex} <- @forbidden, Regex.match?(regex, text), do: label
+    for {label, regex} <- @forbidden,
+        [term | _] <- [Regex.run(regex, text)],
+        do: {label, term}
   end
 
   defp allowed?(path, label), do: Enum.any?(@allowlist, &match?({^path, ^label, _}, &1))
