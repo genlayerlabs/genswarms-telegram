@@ -35,8 +35,7 @@ defmodule Genswarms.Telegram.NeutralityTest do
     {"mm: callback prefix", ~r/["'`]mm:[a-z_]/},
     {"gg: callback prefix", ~r/["'`]gg:[a-z_]/},
     # Importer-specific action names.
-    {"treasury action",
-     ~r/\btr(setup|view|list|claim|withdraw|payout|transfer|accept)\b/},
+    {"treasury action", ~r/\btr(setup|view|list|claim|withdraw|payout|transfer|accept)\b/},
     {"evidence_start action", ~r/\bevidence_start\b/},
     # Importer agent / persona / policy names.
     {"group_guard object", ~r/\bgroup_?guard\b/i},
