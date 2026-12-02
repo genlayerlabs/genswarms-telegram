@@ -97,6 +97,10 @@ defmodule Genswarms.Telegram.ParserThreadModeTest do
     end
 
     assert cid(message(@reply), thread_mode: fn _ -> "12" end) == "tg:-1003762806404:12"
+
+    for same <- [7, "7", "007", "+7"] do
+      assert cid(message(@reply), thread_mode: fn _ -> same end) == "tg:-1003762806404:7"
+    end
   end
 
   test "an unknown mode is rejected instead of silently falling back" do
@@ -110,6 +114,11 @@ defmodule Genswarms.Telegram.ParserThreadModeTest do
 
     assert {:ok, %{conversation_id: "tg:-1003762806404:5123"}} =
              Webhook.parse(body, %{}, thread_mode: :telegram_strict)
+
+    assert {:ok, %{conversation_id: "tg:-1003762806404:5123"}} =
+             Webhook.parse(body, %{}, thread_mode: "telegram_strict")
+
+    assert {:ok, %{conversation_id: "tg:-1003762806404:0"}} = Webhook.parse(body, %{})
   end
 
   test "ingress validates thread_mode once at boot" do
