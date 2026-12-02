@@ -218,6 +218,25 @@ when the rate limit is off), and past 10,000 keys the least-recent half is
 evicted. `max_chars` counts the raw text. A raising host fun is logged and the
 message passes; any other `spam_guard` value raises at boot.
 
+## Topic thread normalization
+
+Telegram sets `message_thread_id` on any group reply (it is the reply-chain
+root), not only on forum topics. `thread_mode` in ingress config (or the
+`thread_mode:` option of `Parser.parse_update/2` and `Webhook.parse/3`) picks
+how it maps to `tg:<chat_id>:<thread_id>`, for messages and callbacks alike:
+
+- `:forum_topics_only` (default) — only messages with `is_topic_message` keep
+  their thread; ordinary group replies stay in the main conversation, thread `0`.
+- `:telegram_strict` — use `message_thread_id` whenever present (each reply
+  chain becomes its own conversation).
+- `fn message -> thread_id end` (Elixir config only) — gets the raw Telegram
+  message map and must return a non-negative integer or integer string (`0` =
+  main conversation). A raise or any other return is logged and falls back to
+  `:forum_topics_only`.
+
+The two modes may be given as strings (JSON config). Any other value raises at
+boot.
+
 ## Security Model
 
 Agents do not choose Telegram targets. Sender binds an opaque slot to a
