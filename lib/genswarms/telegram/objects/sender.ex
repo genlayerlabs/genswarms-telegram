@@ -142,7 +142,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
       slot_prefix: Map.get(config, :slot_prefix, "telegram_agent"),
       slots: restore_bindings(delivery_effects),
       turns: %{},
-      typed: %{},
+      credited: %{},
       turn_ttl_ms: validate_turn_ttl!(Map.get(config, :turn_ttl_ms, 600_000)),
       send_sources: Map.get(config, :send_sources, [binding_authority]),
       progress_sources: Map.get(config, :progress_sources, [binding_authority]),
@@ -311,19 +311,19 @@ defmodule Genswarms.Telegram.Objects.Sender do
         {:noreply, state}
 
       n when n <= 1 ->
-        {:noreply,
-         %{
-           state
-           | typing: Map.delete(state.typing, cid),
-             # typing credits lapse with the indicator; queued turns keep theirs
-             owed: put_owed(state.owed, cid, turn_credits(state, cid)),
-             typed: Map.delete(state.typed, cid),
-             chat_leases: drop_leases_for(state.chat_leases, cid),
-             ingress_typing: MapSet.delete(state.ingress_typing, cid),
-             typing_refs: Map.delete(state.typing_refs, cid),
-             last_reply_ms: Map.delete(state.last_reply_ms, cid),
-             last_reply_sig: Map.delete(state.last_reply_sig, cid)
-         }}
+        state = %{
+          state
+          | typing: Map.delete(state.typing, cid),
+            # typing credits lapse with the indicator; queued turns keep theirs
+            owed: put_owed(state.owed, cid, turn_credits(state, cid)),
+            chat_leases: drop_leases_for(state.chat_leases, cid),
+            ingress_typing: MapSet.delete(state.ingress_typing, cid),
+            typing_refs: Map.delete(state.typing_refs, cid),
+            last_reply_ms: Map.delete(state.last_reply_ms, cid),
+            last_reply_sig: Map.delete(state.last_reply_sig, cid)
+        }
+
+        {:noreply, trim_credited(state, cid)}
 
       n ->
         send_chat_action(state, cid)
@@ -373,6 +373,20 @@ defmodule Genswarms.Telegram.Objects.Sender do
           Process.send_after(self(), {:progress_expire, cid}, state.progress_ttl_ms - idle)
           {:noreply, state}
         end
+    end
+  end
+
+  # Only the latest stamp's timer forgets it; a held tail still needs the window.
+  def handle_info({:forget_reply, cid, t}, state) do
+    if Map.get(state.last_reply_ms, cid) == t and not Map.has_key?(state.held, cid) do
+      {:noreply,
+       %{
+         state
+         | last_reply_ms: Map.delete(state.last_reply_ms, cid),
+           last_reply_sig: Map.delete(state.last_reply_sig, cid)
+       }}
+    else
+      {:noreply, state}
     end
   end
 
@@ -694,23 +708,25 @@ defmodule Genswarms.Telegram.Objects.Sender do
             queued? = is_integer(parent) and List.keymember?(live, parent, 0)
             q = if queued?, do: live, else: live ++ [{parent, now}]
             kept = Enum.take(q, -@turn_queue_max)
-            {kept, length(q0) - length(live) + length(q) - length(kept), cid, queued?}
+            {kept, (q0 -- live) ++ (q -- kept), cid, queued?}
 
           %{cid: old_cid, queue: q0} ->
-            {[{parent, now}], length(q0), old_cid, false}
+            {[{parent, now}], q0, old_cid, false}
 
           nil ->
-            {[{parent, now}], 0, cid, false}
+            {[{parent, now}], [], cid, false}
         end
 
-      # a held tail from the previous turn flushes first, as in `typing`
+      # release before crediting: a retry of an expired entry must lose the
+      # old credit and then earn a fresh one. A held tail from the previous
+      # turn flushes first, as in `typing`.
       credit = if queued?, do: &note_inbound/3, else: &credit_turn/3
 
       state =
         slot
         |> rebind_chat_lease(cid, state)
+        |> release_entries(old_cid, dropped)
         |> credit.(cid, parent)
-        |> release_owed(old_cid, dropped)
         |> then(&flush_held(cid, &1))
 
       {:ok,
@@ -4055,14 +4071,15 @@ defmodule Genswarms.Telegram.Objects.Sender do
       true ->
         own = Map.get(msg, "reply_to_message_id")
         live = live_turns(turn.queue, monotonic_ms(), state)
-        state = release_owed(state, cid, length(turn.queue) - length(live))
+        state = release_entries(state, cid, turn.queue -- live)
 
         case pop_turn(live, own) do
           {parent, rest} ->
             msg = if is_nil(own), do: Map.put(msg, "reply_to_message_id", parent), else: msg
             # re-note the parent: it may have aged out of the 8-id inbound cache
             # while queued, and send_text validates the reply tag against it
-            state = note_inbound(state, cid, parent)
+            # its credit is spent by this reply (reply_typing), so forget the id
+            state = state |> note_inbound(cid, parent) |> uncredit(cid, [parent])
             {:ok, msg, %{state | turns: Map.put(state.turns, slot, %{turn | queue: rest})}}
 
           nil ->
@@ -4100,13 +4117,17 @@ defmodule Genswarms.Telegram.Objects.Sender do
     end
   end
 
+  defp release_entries(state, cid, entries) do
+    state
+    |> uncredit(cid, for({id, _at} <- entries, is_integer(id), do: id))
+    |> release_owed(cid, length(entries))
+  end
+
   defp release_owed(state, _cid, n) when n <= 0, do: state
 
   defp release_owed(state, cid, n) do
-    case Map.get(state.owed, cid, 0) - n do
-      left when left > 0 -> %{state | owed: Map.put(state.owed, cid, left)}
-      _ -> %{state | owed: Map.delete(state.owed, cid)}
-    end
+    state = %{state | owed: put_owed(state.owed, cid, max(Map.get(state.owed, cid, 0) - n, 0))}
+    trim_credited(state, cid)
   end
 
   # ponytail: mirrors send_text's emptiness check, so redact_outbound runs
@@ -4154,8 +4175,13 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
   defp prepare_delivery(_from, _cid, _origin, state), do: {:cont, state}
 
-  defp stamp_reply(state, cid, :reply),
-    do: %{state | last_reply_ms: Map.put(state.last_reply_ms, cid, monotonic_ms())}
+  # The window stamp outlives typing for chats that never typed (or stopped),
+  # so each stamp schedules its own cleanup once the spam window has passed.
+  defp stamp_reply(state, cid, :reply) do
+    t = monotonic_ms()
+    Process.send_after(self(), {:forget_reply, cid, t}, @spam_window_ms + 250)
+    %{state | last_reply_ms: Map.put(state.last_reply_ms, cid, t)}
+  end
 
   defp stamp_reply(state, _cid, _origin), do: state
 
@@ -4282,37 +4308,55 @@ defmodule Genswarms.Telegram.Objects.Sender do
   defp note_inbound(state, _cid, _id), do: state
 
   # `typing` and `turn` can both announce one inbound message, in either order:
-  # owe its reply once. `typing` owes nothing for a message it already saw or a
-  # queued turn already carries; otherwise it owes one and remembers the id
-  # (`typed`) so a later `turn` adopts that credit instead of adding another.
+  # owe its reply once. `credited[cid]` lists the message ids whose credit is
+  # still outstanding (it lives and is released with that credit, see
+  # trim_credited/2), so the check never depends on the 8-id inbound cache.
+  # `typing` also skips a message it already saw (a retried announcement).
   defp credit_typing(state, cid, id) do
-    seen? =
-      is_integer(id) and (id in Map.get(state.inbound, cid, []) or queued_turn?(state, cid, id))
-
+    seen? = is_integer(id) and id in Map.get(state.inbound, cid, [])
     state = note_inbound(state, cid, id)
-
-    cond do
-      seen? ->
-        state
-
-      is_integer(id) ->
-        typed = Enum.take([id | Map.get(state.typed, cid, [])], @inbound_max)
-        %{add_owed(state, cid) | typed: Map.put(state.typed, cid, typed)}
-
-      true ->
-        add_owed(state, cid)
-    end
+    if seen?, do: state, else: credit_once(state, cid, id)
   end
 
-  # A new queue entry carries one credit: adopt `typing`'s for its message, or add one.
+  # A new queue entry carries one credit: adopt one `typing` gave its message, or add one.
   defp credit_turn(state, cid, parent) do
-    state = note_inbound(state, cid, parent)
-    typed = Map.get(state.typed, cid, [])
-
-    if is_integer(parent) and parent in typed,
-      do: %{state | typed: Map.put(state.typed, cid, List.delete(typed, parent))},
-      else: add_owed(state, cid)
+    state |> note_inbound(cid, parent) |> credit_once(cid, parent)
   end
+
+  defp credit_once(state, cid, id) when is_integer(id) do
+    ids = Map.get(state.credited, cid, [])
+
+    if id in ids,
+      do: state,
+      else: %{add_owed(state, cid) | credited: Map.put(state.credited, cid, ids ++ [id])}
+  end
+
+  defp credit_once(state, cid, _id), do: add_owed(state, cid)
+
+  defp uncredit(state, cid, ids) do
+    left = Map.get(state.credited, cid, []) -- ids
+    %{state | credited: put_list(state.credited, cid, left)}
+  end
+
+  # Never more ids than outstanding credits: when `owed` drops (a reply, a
+  # lapse), forget the oldest ids no queued turn still holds, then any.
+  defp trim_credited(state, cid) do
+    ids = Map.get(state.credited, cid, [])
+    excess = length(ids) - Map.get(state.owed, cid, 0)
+
+    ids =
+      if excess > 0 do
+        {stale, held} = Enum.split_with(ids, &(not queued_turn?(state, cid, &1)))
+        Enum.drop(stale, excess) ++ Enum.drop(held, max(excess - length(stale), 0))
+      else
+        ids
+      end
+
+    %{state | credited: put_list(state.credited, cid, ids)}
+  end
+
+  defp put_list(map, key, []), do: Map.delete(map, key)
+  defp put_list(map, key, list), do: Map.put(map, key, list)
 
   defp add_owed(state, cid), do: %{state | owed: Map.update(state.owed, cid, 1, &(&1 + 1))}
 
@@ -4330,7 +4374,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
   defp drop_turns(state, slot) do
     case Map.pop(state.turns, slot) do
       {nil, _turns} -> state
-      {%{cid: cid, queue: q}, turns} -> release_owed(%{state | turns: turns}, cid, length(q))
+      {%{cid: cid, queue: q}, turns} -> release_entries(%{state | turns: turns}, cid, q)
     end
   end
 
@@ -4435,16 +4479,19 @@ defmodule Genswarms.Telegram.Objects.Sender do
     owed = max(0, Map.get(state.owed, cid, 0) - 1)
     state = %{state | chat_leases: drop_leases_for(state.chat_leases, cid)}
 
-    if owed > 0 do
-      keep_typing(cid, %{state | owed: Map.put(state.owed, cid, owed)})
-    else
-      %{
-        state
-        | typing: Map.delete(state.typing, cid),
-          owed: Map.delete(state.owed, cid),
-          ingress_typing: MapSet.delete(state.ingress_typing, cid)
-      }
-    end
+    state =
+      if owed > 0 do
+        keep_typing(cid, %{state | owed: Map.put(state.owed, cid, owed)})
+      else
+        %{
+          state
+          | typing: Map.delete(state.typing, cid),
+            owed: Map.delete(state.owed, cid),
+            ingress_typing: MapSet.delete(state.ingress_typing, cid)
+        }
+      end
+
+    trim_credited(state, cid)
   end
 
   defp keep_typing(cid, state) do
@@ -4494,6 +4541,9 @@ defmodule Genswarms.Telegram.Objects.Sender do
       %{state | pumping: true}
     end
   end
+
+  # rate limiting off: record nothing, or `window` grows by one entry per send
+  defp throttle(%{rate_per_sec: rate} = state) when rate <= 0, do: state
 
   defp throttle(state) do
     now = monotonic_ms()
