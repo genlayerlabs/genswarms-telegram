@@ -150,6 +150,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
       own_message_window: Map.get(config, :own_message_window, 200),
       own_messages: %{},
       delivery_effects: delivery_effects,
+      agent_card_guard: Map.get(config, :agent_card_guard),
       identity_sink: Map.get(config, :identity_sink, Genswarms.Telegram.IdentitySink.Noop),
       inbound: %{},
       typing: %{},
@@ -342,7 +343,15 @@ defmodule Genswarms.Telegram.Objects.Sender do
   defp dispatch(from, %{"action" => action} = msg, state) do
     case authorize_action(from, action, msg, state) do
       {:ok, gate} ->
-        dispatch_authorized(from, Map.put(msg, @gate_key, gate), state)
+        case guard_agent_card(from, action, msg, gate, state) do
+          :allow ->
+            dispatch_authorized(from, Map.put(msg, @gate_key, gate), state)
+
+          {:reject, reason} ->
+            reason = {:agent_card_rejected, reason}
+            _ = maybe_effect(state, :action_refused, [from, %{action: action, reason: reason}])
+            {:error, reason, state}
+        end
 
       {:error, :unbound_slot} when action == "reply" ->
         # An agent slot replied but has no session binding: the user's turn
@@ -362,6 +371,28 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp dispatch(_from, _msg, state), do: {:error, :unknown_action, state}
+
+  # Host safety hook for untrusted (bound agent slot) card content. Trusted
+  # named objects and :internal emits never reach it; plain text has no card.
+  # Fails closed: a raise or a non-contract return rejects the card.
+  defp guard_agent_card(from, action, msg, %{caller: :bound_slot}, state)
+       when action in ~w(send_card stream_card edit_card) and
+              is_function(state.agent_card_guard, 3) do
+    card = Map.get(msg, "card")
+    card = if is_map(card), do: Map.put(card, "buttons", card_buttons(msg)), else: card
+    slot = to_string(from)
+    origin = %{action: action, from: from, slot: slot, conversation_id: state.slots[slot]}
+
+    case state.agent_card_guard.(origin, card, state) do
+      :allow -> :allow
+      {:reject, reason} -> {:reject, reason}
+      other -> {:reject, {:invalid_guard_result, other}}
+    end
+  rescue
+    e -> {:reject, {:guard_raised, Exception.message(e)}}
+  end
+
+  defp guard_agent_card(_from, _action, _msg, _gate, _state), do: :allow
 
   defp authorize_action(from, action, msg, state) do
     caller = caller_scope(from, state)
