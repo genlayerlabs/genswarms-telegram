@@ -564,15 +564,25 @@ agent reply:
   goes to the bound conversation, ignoring any `conversation_id` in the payload,
   and spends the allowance. Optional `reply_to_message_id` threads that reply
   when it carries no parent of its own.
-- Further replies from the slot before the next `turn` make no Bot API call:
+- Once the allowances run out, further replies from the slot make no Bot API call:
   they are recorded in `audit` as `{:error, :turn_spent}` and reported via the
   `reply_suppressed` effect with `origin: :turn_clamp`.
-- A new `turn` re-arms exactly one reply. `unbind_session` clears the binding
-  and the allowance; unbound agent slots still fail closed.
+- Each `turn` adds one allowance. Overlapping turns for the same conversation
+  queue in order (at most 20 per slot, oldest dropped): two user messages
+  before the agent answers allow two replies, threaded to the first message
+  and then the second. A `turn` without `reply_to_message_id` (for example a
+  wake) queues an unthreaded allowance. A `turn` for a different conversation
+  drops the queued ones.
+- A `turn` flushes any held reply tail for the conversation first, like
+  `typing`. A `typing` and a `turn` for the same inbound message owe one reply,
+  whichever arrives first.
+- `unbind_session` clears the binding and the allowances; unbound agent slots
+  still fail closed.
 
-Compatibility: `bind_session` is unchanged and does not arm a clamp, so slots that
-never received a `turn` keep multi-reply behaviour (subject to the conversation spam
-window). Only `reply` is clamped; `send`, cards, and media are not.
+Compatibility: `bind_session` never arms a clamp and clears any earlier `turn`
+allowances for the slot, so slots bound with it keep multi-reply behaviour
+(subject to the conversation spam window). Only `reply` is clamped; `send`,
+cards, and media are not.
 
 `SessionRuntime.Default` sends `turn` by default, once per routed message or
 `agent_wake`, with `reply_to_message_id` set to the inbound user message (none
