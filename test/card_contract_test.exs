@@ -74,6 +74,45 @@ defmodule Genswarms.Telegram.CardContractTest do
     end
   end
 
+  test "list items accept inline arrays like a paragraph and validation never raises" do
+    rich = [%{"kind" => "bold", "text" => "Step."}, " plain text after it."]
+
+    for kind <- ~w(list checklist references) do
+      card = %{"title" => "T", "blocks" => [%{"kind" => kind, "items" => [rich]}]}
+      assert :ok = Card.validate(card), kind
+      assert {:ok, %{html: html}} = Card.to_rich_message(card)
+      assert html =~ "<b>Step.</b> plain text after it.", kind
+    end
+
+    assert {:error, [%{path: "card.blocks[0].items[0][0].kind"}]} =
+             Card.validate(%{
+               "blocks" => [
+                 %{"kind" => "list", "items" => [[%{"kind" => "nope", "text" => "x"}]]}
+               ]
+             })
+
+    assert {:error, [%{path: "card.blocks[0].items[0].text[0].kind"}]} =
+             Card.validate(%{
+               "blocks" => [
+                 %{
+                   "kind" => "list",
+                   "items" => [%{"text" => [%{"kind" => "nope", "text" => "x"}]}]
+                 }
+               ]
+             })
+
+    for item <- [1, 1.5, nil, true, [], [["a", ["b"]]], [1, nil], %{}, %{"text" => nil}],
+        kind <- ~w(list checklist references) do
+      result = Card.validate(%{"blocks" => [%{"kind" => kind, "items" => [item]}]})
+
+      assert result == :ok or
+               match?({:error, [%{path: "card.blocks[0].items[0]" <> _} | _]}, result)
+    end
+
+    assert {:error, [%{path: "card.blocks[0].items[0].media_type"}]} =
+             Card.validate(%{"blocks" => [%{"kind" => "collage", "items" => ["not a map"]}]})
+  end
+
   test "card validation errors teach agents how to repair malformed cards" do
     broken_cards = [
       {Card.validate(%{"blocks" => []}, %{require_title?: true}), "missing required title"},
