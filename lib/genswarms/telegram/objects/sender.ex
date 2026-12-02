@@ -26,6 +26,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
   @audit_max 1_000
   @caption_limit 1_024
   @inbound_max 8
+  @turn_queue_max 20
   @inbound_cids_max 2_048
   @max_typing_ticks 15
   @progress_text_max 200
@@ -606,8 +607,11 @@ defmodule Genswarms.Telegram.Objects.Sender do
          state
        ) do
     if from == state.binding_authority do
-      state = rebind_chat_lease(to_string(slot), cid, state)
-      {:ok, %{state | slots: Map.put(state.slots, to_string(slot), cid)}}
+      slot = to_string(slot)
+      state = rebind_chat_lease(slot, cid, state)
+      # bind_session opts the slot out of the turn clamp
+      {:ok,
+       %{state | slots: Map.put(state.slots, slot, cid), turns: Map.delete(state.turns, slot)}}
     else
       {:error, :unauthorized_binding, state}
     end
@@ -632,17 +636,29 @@ defmodule Genswarms.Telegram.Objects.Sender do
     if from == state.binding_authority do
       parent = Map.get(msg, "reply_to_message_id")
       slot = to_string(slot)
-      state = rebind_chat_lease(slot, cid, state)
-      # the turn owes its reply, so the conversation spam window can't hold it;
-      # max/2 (not +1) so a `typing` for the same inbound doesn't double-count
-      state = note_inbound(state, cid, parent)
-      state = %{state | owed: Map.update(state.owed, cid, 1, &max(&1, 1))}
+
+      # Overlapping turns in one conversation queue (FIFO, bounded, oldest
+      # dropped); a turn for another conversation replaces stale parents.
+      queue =
+        case Map.get(state.turns, slot) do
+          %{cid: ^cid, queue: q} -> Enum.take(q ++ [parent], -@turn_queue_max)
+          _ -> [parent]
+        end
+
+      # the turn owes its reply, so the conversation spam window can't hold
+      # it (owe_once: no double count with `typing`); a held tail from the
+      # previous turn flushes first, as in `typing`
+      state =
+        slot
+        |> rebind_chat_lease(cid, state)
+        |> owe_once(cid, parent)
+        |> then(&flush_held(cid, &1))
 
       {:ok,
        %{
          state
          | slots: Map.put(state.slots, slot, cid),
-           turns: Map.put(state.turns, slot, {:armed, parent})
+           turns: Map.put(state.turns, slot, %{cid: cid, queue: queue})
        }}
     else
       {:error, :unauthorized_binding, state}
@@ -654,8 +670,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
       state =
         if from == state.binding_authority do
           state
-          |> note_inbound(cid, Map.get(msg, "message_id"))
-          |> Map.update!(:owed, &Map.update(&1, cid, 1, fn n -> n + 1 end))
+          |> owe_once(cid, Map.get(msg, "message_id"))
           # a held tail from the PREVIOUS turn flushes now, so it lands before
           # the answer to this new message (order preserved for the user)
           |> then(&flush_held(cid, &1))
@@ -3902,11 +3917,11 @@ defmodule Genswarms.Telegram.Objects.Sender do
       nil ->
         {:ok, msg, state}
 
-      {:armed, parent} ->
+      %{queue: [parent | rest]} = turn ->
         {:ok, Map.put_new(msg, "reply_to_message_id", parent),
-         %{state | turns: Map.put(state.turns, slot, :spent)}}
+         %{state | turns: Map.put(state.turns, slot, %{turn | queue: rest})}}
 
-      :spent ->
+      %{queue: []} ->
         cid = Map.get(state.slots, slot)
         _ = maybe_effect(state, :reply_suppressed, [cid, %{origin: :turn_clamp, from: from}])
         {:spent, record_send(state, cid, nil, {:error, :turn_spent})}
@@ -4072,6 +4087,15 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp note_inbound(state, _cid, _id), do: state
+
+  # `typing` and `turn` can both announce one inbound message, in either order:
+  # owe its reply once. Id-less announcements always owe one.
+  defp owe_once(state, cid, id) do
+    seen? = is_integer(id) and id in Map.get(state.inbound, cid, [])
+    state = note_inbound(state, cid, id)
+
+    if seen?, do: state, else: %{state | owed: Map.update(state.owed, cid, 1, &(&1 + 1))}
+  end
 
   def validate_reply_tag(cid, id, state) when is_integer(id) do
     if id in Map.get(state.inbound, cid, []), do: id, else: nil
