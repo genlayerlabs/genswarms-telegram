@@ -28,7 +28,7 @@
   conversation ID out of agent environments; `priv/reply.sh` no longer needs it.
 - Ingress: direct polling takes a host-local per-token lock first; a duplicate
   poller fails to start before calling Telegram. Lock environment errors (bad
-  temp dir, socket path too long) fail open: logged, polling continues unguarded.
+  lock dir) fail open: logged, polling continues unguarded.
   Opt out with `poll_guard: false`.
 - Ingress: optional `callback_namespace` guard; foreign or malformed
   `<prefix>:<key>:<payload>` callbacks are acked and skipped.
