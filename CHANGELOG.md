@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sender: optional `agent_card_guard` host hook rejects unsafe agent-sent
+  cards before any Bot API call; trusted emits and plain text bypass it.
 - Sender: add the host-only `handle_agent_reply/4` callback for immutable turn
   context, keeping delayed replies in their original conversation and parent
   after slot reuse without granting the rebound slot edit authority. The reply

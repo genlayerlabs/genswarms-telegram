@@ -186,6 +186,32 @@ By default, `Ingress` uses `memory_policy: :none`, so no durable `MEMORY.md`
 files are created unless the host opts in. `memory_policy: :dm_only` persists
 only private chats; `memory_policy: :all` also persists group and topic context.
 
+### Agent card guard (host-supplied safety hook)
+
+Some cards carry authority: buttons can stand for workflow confirms, admin
+controls or other callbacks only trusted code should produce. The package does
+not know your card schema, so it does not judge cards itself. Instead the host
+can pass a guard that sees every card a bound agent slot tries to send:
+
+```elixir
+agent_card_guard: fn origin, card, sender_state ->
+  # origin: %{action: "send_card" | "stream_card" | "edit_card",
+  #           from: slot, slot: "telegram_agent_0", conversation_id: bound_cid}
+  # card: the agent's decoded card map, with effective "buttons" merged in
+  if forged?(card), do: {:reject, :forged_action}, else: :allow
+end
+```
+
+- Runs only for untrusted agent cards (bound slots). Trusted named objects
+  and `:internal` emits are not checked; plain text replies skip it.
+- `conversation_id` is the slot's bound conversation, never the agent's
+  requested target.
+- A rejection makes no Bot API call, replies `agent_card_rejected` to the
+  caller and reports `action_refused(from, %{action: ..., reason:
+  {:agent_card_rejected, reason}})` on `delivery_effects` for auditing.
+- Fails closed: a raise or any return other than `:allow` / `{:reject, reason}`
+  rejects the card. Unset (the default) keeps the old behaviour.
+
 ## Object Protocol
 
 Ingress:
