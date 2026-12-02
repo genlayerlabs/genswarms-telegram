@@ -301,4 +301,50 @@ defmodule Genswarms.Telegram.SenderChatActionLeaseTest do
     assert length(methods(fake)) == 3
     assert state.typing[@cid] == 14
   end
+
+  @tag timeout: 15_000
+  test "typing bookkeeping is empty after many chats finish via reply and final tick" do
+    {_fake, state} = boot()
+    chats = for i <- 1..20, do: {"slot_#{i}", "tg:#{1000 + i}:0"}
+
+    # half via ingress typing, half via a helper lease
+    state =
+      Enum.reduce(chats, state, fn {slot, cid}, st ->
+        st = bind(st, slot, cid)
+
+        if rem(String.length(slot), 2) == 0 do
+          {:noreply, st} =
+            Sender.handle_message(
+              :telegram_ingress,
+              %{"action" => "typing", "conversation_id" => cid, "message_id" => 1},
+              st
+            )
+
+          st
+        else
+          {:noreply, st} = lease(:helper, "start", st, %{"slot" => slot})
+          st
+        end
+      end)
+
+    state =
+      Enum.reduce(chats, state, fn {slot, _cid}, st ->
+        {:noreply, st} =
+          Sender.handle_message(String.to_atom(slot), %{"action" => "reply", "text" => "ok"}, st)
+
+        st
+      end)
+
+    state =
+      Enum.reduce(chats, state, fn _, st ->
+        assert_receive {:typing, _cid, _ref} = tick, 5_000
+        {:noreply, st} = Sender.handle_info(tick, st)
+        st
+      end)
+
+    assert state.typing == %{}
+    assert state.typing_refs == %{}
+    assert state.ingress_typing == MapSet.new()
+    assert state.chat_leases == %{}
+  end
 end
