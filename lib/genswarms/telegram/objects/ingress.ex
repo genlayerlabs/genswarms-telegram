@@ -4,13 +4,50 @@ defmodule Genswarms.Telegram.Objects.Ingress do
   """
 
   alias Genswarms.Telegram.{Adapter, Addressing, Client, ConversationId, Parser, Poller}
+  alias Genswarms.Telegram.{BotRef, PollGuard}
+  alias Genswarms.Telegram.SpamGuard
   require Logger
 
   def init(config \\ %{}) do
     state = new(config)
+    guard? = state.poll_enabled and Map.get(config, :poll_guard, true)
+
+    # Direct getUpdates polling is single-consumer per bot: refuse to start
+    # when another local poller holds the lock. Any other lock error (bad tmp
+    # dir, path too long) fails OPEN so an environment problem never stops
+    # polling for existing deployments.
+    case if(guard?, do: PollGuard.acquire(poll_lock_key(state)), else: {:ok, nil}) do
+      {:error, {:poll_locked, _} = reason} ->
+        Logger.error("telegram ingress: not polling, #{inspect(reason)}")
+        {:error, reason}
+
+      {:error, reason} ->
+        Logger.error(
+          "telegram ingress: poll lock unavailable (#{inspect(reason)}); " <>
+            "polling WITHOUT the singleton guard"
+        )
+
+        start_polling(state)
+
+      {:ok, lock} ->
+        start_polling(%{state | poll_lock: lock})
+    end
+  end
+
+  defp start_polling(state) do
     if state.poll_enabled, do: Process.send_after(self(), :poll, 0)
     {:ok, state}
   end
+
+  # Key on the fingerprint of the token getUpdates will actually use (client_opts
+  # may override the configured one); bot_ref only when no token resolves.
+  defp poll_lock_key(state) do
+    token = Keyword.get(client_opts(state), :token)
+    if is_binary(token) and token != "", do: BotRef.from_token(token), else: state.bot_ref
+  end
+
+  def terminate(_reason, %{poll_lock: lock}) when lock != nil, do: PollGuard.release(lock)
+  def terminate(_reason, _state), do: :ok
 
   def new(config \\ %{}) do
     token = Genswarms.Telegram.BotRef.resolve_token(config)
@@ -55,12 +92,17 @@ defmodule Genswarms.Telegram.Objects.Ingress do
       # backpressure: at most this many NEW conversations (each = one agent
       # spawn) opened per poll; the rest stay queued in Telegram for next cycle
       max_new_sessions_per_poll: Map.get(config, :max_new_sessions_per_poll, 8),
+      thread_mode: Parser.thread_mode!(Map.get(config, :thread_mode)),
       poll_ref: nil,
       poll_pid: nil,
+      poll_lock: nil,
       poll_failures: 0,
       last_poll_ok_ms: nil,
       conflict_count: 0,
+      last_error: nil,
       poll_health_sink: Map.get(config, :poll_health_sink),
+      callback_namespace:
+        Genswarms.Telegram.CallbackNamespace.normalize(Map.get(config, :callback_namespace)),
       allowed_updates:
         Map.get(config, :allowed_updates, [
           "message",
@@ -68,6 +110,11 @@ defmodule Genswarms.Telegram.Objects.Ingress do
           "callback_query",
           "my_chat_member"
         ]),
+      # Opt-in spam guard (#11), checked after addressing, before session
+      # spawn. nil/false = off; true/map = built-in SpamGuard limits;
+      # fn event -> :pass | {:skip, reason} = host policy.
+      spam_guard: spam_guard_config(Map.get(config, :spam_guard)),
+      spam_buckets: %{},
       routed: [],
       replies: []
     }
@@ -102,7 +149,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
   # keeps the PRE-call state on a raise during send-many fan-out), the ref can
   # outlive its finished task — and since re-arming happens only in the result
   # and :DOWN paths, dropping the tick here would kill polling forever: a dead
-  # poller inside a live object (genmochi prod, 2026-08-21). Reap and repoll.
+  # poller inside a live object (seen in production, 2026-08-21). Reap and repoll.
   def handle_info(:poll, %{poll_ref: ref} = state) when is_reference(ref) do
     pid = Map.get(state, :poll_pid)
 
@@ -138,7 +185,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
               "#{inspect(kind)} #{inspect(reason)}"
           )
 
-          {%{state | poll_failures: failures}, []}
+          {%{state | poll_failures: failures}
+           |> Map.put(:last_error, poll_error_text({kind, reason}, state)), []}
       end
 
     notify_health_sink(state)
@@ -157,7 +205,10 @@ defmodule Genswarms.Telegram.Objects.Ingress do
       "telegram ingress poll task died before result (#{failures} in a row): #{inspect(reason)}"
     )
 
-    state = %{state | poll_ref: nil, poll_pid: nil, poll_failures: failures}
+    state =
+      %{state | poll_ref: nil, poll_pid: nil, poll_failures: failures}
+      |> Map.put(:last_error, poll_error_text(reason, state))
+
     schedule_poll(state)
     {:noreply, state}
   end
@@ -185,6 +236,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
      %{
        ok: true,
        bot_ref: state.bot_ref,
+       poll_enabled: state.poll_enabled,
+       last_error: Map.get(state, :last_error),
        routed: length(state.routed),
        last_poll_ok_ms: state.last_poll_ok_ms,
        conflict_count: state.conflict_count,
@@ -303,8 +356,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
       {:ok, %{ok: true, duplicate: true}, state}
     else
       result =
-        case Parser.parse_update(update) do
-          {:ok, event} -> handle_event_with_effects(event, state)
+        case Parser.parse_update(update, thread_mode: state.thread_mode) do
+          {:ok, event} -> guard_callback_namespace(event, state)
           :ignore -> {:ok, %{ok: true, ignored: true}, state}
           {:error, reason} -> {:error, reason, state}
         end
@@ -312,6 +365,30 @@ defmodule Genswarms.Telegram.Objects.Ingress do
       mark_processed(result, state, update_id)
     end
   end
+
+  # Runs before any host hook: foreign/malformed namespaced callbacks are
+  # acked and skipped; matching ones continue with the namespace stripped.
+  defp guard_callback_namespace(%{type: :callback} = event, state) do
+    case Genswarms.Telegram.CallbackNamespace.classify(
+           Map.get(event, :data),
+           state.callback_namespace
+         ) do
+      {:ok, data} ->
+        handle_event_with_effects(Map.put(event, :data, data), state)
+
+      bad ->
+        _ =
+          Client.answer_callback_query(
+            state.client,
+            %{callback_query_id: event.callback_query_id},
+            client_opts(state)
+          )
+
+        skip_event(event, "#{bad}_callback_namespace", state)
+    end
+  end
+
+  defp guard_callback_namespace(event, state), do: handle_event_with_effects(event, state)
 
   defp handle_event_with_effects(event, state) do
     meta = ingress_meta(state)
@@ -407,10 +484,92 @@ defmodule Genswarms.Telegram.Objects.Ingress do
 
   defp handle_text_event(event, state) do
     if addressed?(event, state) do
-      deliver_to_session(event, state)
+      case spam_check(event, state) do
+        {:pass, checked} ->
+          # a failed delivery is retried next poll: don't count it twice
+          case deliver_to_session(event, checked) do
+            {:error, reason, st} -> {:error, reason, %{st | spam_buckets: state.spam_buckets}}
+            result -> result
+          end
+
+        {:skip, reason, state} ->
+          skip_event(event, reason, state)
+      end
     else
       skip_event(event, "not_addressed", state)
     end
+  end
+
+  defp spam_guard_config(guard) when guard in [nil, false], do: nil
+  defp spam_guard_config(true), do: SpamGuard.config(%{})
+  defp spam_guard_config(fun) when is_function(fun, 1), do: fun
+  defp spam_guard_config(opts) when is_map(opts), do: validate_spam_guard!(opts)
+
+  defp spam_guard_config(opts) when is_list(opts) do
+    if Keyword.keyword?(opts), do: validate_spam_guard!(opts), else: invalid_spam_guard!(opts)
+  end
+
+  defp spam_guard_config(other), do: invalid_spam_guard!(other)
+
+  defp validate_spam_guard!(opts) do
+    cfg = SpamGuard.config(opts)
+    limits = [cfg.window, cfg.max_per_min, cfg.max_repeat, cfg.max_chars]
+    # ponytail: 1000 caps per-key bucket size; raise if a host needs more
+    counts_bounded? = cfg.max_per_min <= 1_000 and cfg.max_repeat <= 1_000
+
+    if is_boolean(cfg.enabled) and Enum.all?(limits, &(is_integer(&1) and &1 >= 0)) and
+         counts_bounded?,
+       do: cfg,
+       else: invalid_spam_guard!(opts)
+  end
+
+  defp invalid_spam_guard!(value) do
+    raise ArgumentError,
+          "spam_guard must be nil, a boolean, a 1-arity fun, or a map/keyword list with " <>
+            "non-negative integer limits (max_per_min/max_repeat <= 1000) and boolean enabled, got: " <>
+            inspect(value)
+  end
+
+  defp spam_check(event, state) do
+    case Map.get(state, :spam_guard) do
+      nil ->
+        {:pass, state}
+
+      fun when is_function(fun, 1) ->
+        case safe_host_guard(fun, event) do
+          {:skip, reason} when is_binary(reason) or is_atom(reason) ->
+            {:skip, reason, state}
+
+          :pass ->
+            {:pass, state}
+
+          other ->
+            Logger.error("spam_guard callback returned #{inspect(other)}, passing")
+            {:pass, state}
+        end
+
+      cfg ->
+        key = {event.chat_id, get_in(event, [:identity, :user_id])}
+        now = System.system_time(:second)
+
+        case SpamGuard.eval(Map.get(state, :spam_buckets, %{}), key, event.text, now, cfg) do
+          {:pass, buckets} -> {:pass, Map.put(state, :spam_buckets, buckets)}
+          {:skip, reason, buckets} -> {:skip, reason, Map.put(state, :spam_buckets, buckets)}
+        end
+    end
+  end
+
+  # A broken host policy must not drop the user's message: log and pass.
+  defp safe_host_guard(fun, event) do
+    fun.(event)
+  rescue
+    e ->
+      Logger.error("spam_guard callback raised: " <> Exception.message(e))
+      :pass
+  catch
+    kind, reason ->
+      Logger.error("spam_guard callback #{kind}: #{inspect(reason)}")
+      :pass
   end
 
   defp command_event?(event),
@@ -499,7 +658,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
              session,
              event.conversation_id,
              state.binding_sinks,
-             session_opts
+             Map.put(session_opts, :reply_to_message_id, inbound_message_id(event))
            ),
          context <- maybe_before_turn(state, event.conversation_id, event.text),
          :ok <-
@@ -538,6 +697,11 @@ defmodule Genswarms.Telegram.Objects.Ingress do
     end
   end
 
+  # The user's message the turn's reply threads to; callbacks point at the
+  # bot's own message and wakes have none.
+  defp inbound_message_id(%{type: :callback}), do: nil
+  defp inbound_message_id(event), do: Map.get(event, :message_id)
+
   # Only a freshly-spawned session (a brand-new conversation) counts against the
   # per-poll cap; reusing a warm pool slot is cheap and shouldn't be throttled.
   defp count_new_session(state, session) do
@@ -561,13 +725,16 @@ defmodule Genswarms.Telegram.Objects.Ingress do
     # queue is not stuck — but `poll_failures` is the health signal the host
     # reads through `notify_health_sink/1`, and silently absorbing crashes here
     # would zero the one counter that makes this class of fault visible.
-    status = if Map.get(state, :crashed_updates, 0) > 0, do: {:error, :update_crashed}, else: status
+    status =
+      if Map.get(state, :crashed_updates, 0) > 0, do: {:error, :update_crashed}, else: status
 
     state =
       if status == :ok do
         %{state | poll_failures: 0, last_poll_ok_ms: System.system_time(:millisecond)}
+        |> Map.put(:last_error, nil)
       else
         %{state | poll_failures: state.poll_failures + 1}
+        |> Map.put(:last_error, poll_error_text(status, state))
       end
 
     {state, messages}
@@ -582,7 +749,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
         do: state.conflict_count + 1,
         else: state.conflict_count
 
-    {%{state | poll_failures: failures, conflict_count: conflict_count}, []}
+    {%{state | poll_failures: failures, conflict_count: conflict_count}
+     |> Map.put(:last_error, poll_error_text(reason, state)), []}
   end
 
   defp process_polled_updates(updates, state) do
@@ -707,6 +875,18 @@ defmodule Genswarms.Telegram.Objects.Ingress do
     end
 
     :ok
+  end
+
+  # `status` answers any caller, and poll crash reasons carry the call args
+  # (client_opts holds the bot token). Redact before truncating so a cut can
+  # never leave a partial token behind.
+  defp poll_error_text(reason, state) do
+    text = inspect(reason, limit: 50, printable_limit: :infinity)
+
+    [Map.get(state, :token), Keyword.get(Map.get(state, :client_opts, []), :token)]
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.reduce(text, &String.replace(&2, &1, "[REDACTED]"))
+    |> String.slice(0, 500)
   end
 
   defp log_poll_error(failures, {:error, reason}) do

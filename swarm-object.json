@@ -42,6 +42,7 @@
       "binding_sinks": { "type": "array", "description": "Nodes notified of slot bindings." },
       "wake_sources": { "type": "array", "description": "Trust gate for agent_wake (0.5.0): engine-stamped senders allowed to wake a session's agent with an operator prompt. Default [] = disabled. Spawn admission is the session runtime's responsibility — a wake to a nonresident conversation may spawn an agent, outside the poll-loop's max_new_sessions_per_poll throttle (wakes don't ride polls); runtimes refuse via ensure_session {:skip, reason} when over their spawn budget (the reference Default runtime bounds live slots via pool_size)." },
       "inject_sources": { "type": "array", "description": "Trust gate for inject_update (0.5.0, BREAKING — was ungated): engine-stamped senders allowed to inject synthetic updates into the full pipeline. Default [] = disabled; list legitimate injectors (e.g. a burst drainer) explicitly." },
+      "spam_guard": { "type": ["boolean", "object"], "description": "Opt-in inbound spam guard, run after addressing and before session spawn/delivery. Default off. true = SpamGuard defaults; object = {window, max_per_min, max_repeat, max_chars} (0 disables a limit). Elixir config may pass fn event -> :pass | {:skip, reason} instead." },
       "memory_policy": {
         "type": "string",
         "enum": ["none", "dm_only", "all"],
@@ -55,12 +56,29 @@
         "x-mutable": true,
         "description": "getUpdates long-polling on/off (single consumer per token)."
       },
+      "poll_guard": {
+        "type": "boolean",
+        "default": true,
+        "description": "With poll_enabled, take a host-local lock per bot token before polling; a second poller fails to start. false for custom poller setups."
+      },
+      "thread_mode": {
+        "type": "string",
+        "enum": ["forum_topics_only", "telegram_strict"],
+        "default": "forum_topics_only",
+        "description": "How message_thread_id maps to the conversation thread (messages and callbacks alike). forum_topics_only: only forum-topic messages keep their thread, ordinary group replies stay in thread 0. telegram_strict: use message_thread_id whenever present. A host fun message -> thread id can only be passed in Elixir config, not JSON."
+      },
       "poll_interval_ms": { "type": "integer", "default": 1500, "x-mutable": true },
       "poll_timeout_s": { "type": "integer", "default": 25, "x-mutable": true },
       "allowed_updates": { "type": "array", "x-mutable": true, "description": "Telegram update types requested from getUpdates." },
       "poll_health_sink": {
         "default": null,
         "description": "Optional 1-arity fun invoked after each poll result fold with %{last_poll_ok_ms:, conflict_count:, poll_failures:, at_ms:} (programmatic config only — never wire-settable, hence no JSON type). Wrapped total: a raising sink never breaks the poll loop."
+      },
+      "callback_namespace": {
+        "type": ["object", "null"],
+        "default": null,
+        "properties": { "prefix": { "type": "string" }, "key": { "type": "string" } },
+        "description": "Optional callback guard: data shaped <prefix>:<key>:<payload> is routed as <payload> when key matches, acked and skipped otherwise. Unprefixed data is unchanged. null = off."
       }
     }
   }

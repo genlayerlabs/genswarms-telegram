@@ -532,6 +532,52 @@ defmodule Genswarms.Telegram.ClientStoreMemoryTest do
     Process.delete(:genswarms_telegram_test_parent)
   end
 
+  test "default session runtime omits conversation identity from supported backends",
+       %{dir: dir} do
+    Process.put(:genswarms_telegram_test_parent, self())
+
+    base_opts = %{
+      bot_ref: "bot-a",
+      workspace_root: Path.join(dir, "identity-free-backends"),
+      swarm_name: "telegram-test",
+      inject_conversation_env: false,
+      conversation_env: "CID",
+      extra_env: %{"HOST_ENV" => "1"}
+    }
+
+    backends = [
+      {:bwrap, {:bwrap, %{extra_env: %{"BACKEND_ENV" => "bwrap"}}}, :extra_env,
+       %{"BACKEND_ENV" => "bwrap", "HOST_ENV" => "1"}},
+      {:docker, {:docker, "telegram-agent:latest", %{env: %{"BACKEND_ENV" => "docker"}}}, :env,
+       %{"BACKEND_ENV" => "docker", "HOST_ENV" => "1"}},
+      {:local, :local, :extra_env, %{"HOST_ENV" => "1"}}
+    ]
+
+    for {name, backend, env_key, expected_env} <- backends do
+      conversation_id = "tg:#{name}:0"
+      opts = Map.put(base_opts, :agent_template, %{backend: backend})
+
+      assert {:ok, session} = DefaultRuntime.ensure_session(conversation_id, opts)
+      assert session.env == %{"HOST_ENV" => "1"}
+      assert session.conversation_id == conversation_id
+      assert_receive {:swarm_add_agent, "telegram-test", spec, _route_opts}
+
+      backend_opts =
+        case spec.backend do
+          {:bwrap, backend_opts} -> backend_opts
+          {:docker, _image, backend_opts} -> backend_opts
+          {:local, backend_opts} -> backend_opts
+        end
+
+      assert backend_opts.workspace == session.workspace
+      backend_env = Map.fetch!(backend_opts, env_key)
+      assert backend_env == expected_env
+      refute conversation_id in Map.values(backend_env)
+    end
+  after
+    Process.delete(:genswarms_telegram_test_parent)
+  end
+
   test "default session runtime evicts old GenSwarms agents before reusing a full slot pool",
        %{dir: dir} do
     Process.put(:genswarms_telegram_test_parent, self())
@@ -699,7 +745,11 @@ defmodule Genswarms.Telegram.ClientStoreMemoryTest do
       evicted: %{slot: :telegram_agent_1, conversation_id: "tg:1:0"}
     }
 
-    opts = %{swarm_name: "telegram-test", binding_authority: :custom_ingress}
+    opts = %{
+      swarm_name: "telegram-test",
+      binding_authority: :custom_ingress,
+      binding_protocol: :bind_session
+    }
 
     assert :ok = DefaultRuntime.bind_session(session, "tg:2:0", [:custom_sender], opts)
 
@@ -723,6 +773,131 @@ defmodule Genswarms.Telegram.ClientStoreMemoryTest do
     assert_receive {:object_barrier, "telegram-test", :custom_sender}
   after
     Process.delete(:genswarms_telegram_test_parent)
+  end
+
+  test "default session runtime binds with a turn carrying the inbound message id" do
+    Process.put(:genswarms_telegram_test_parent, self())
+    session = %{slot: :telegram_agent_0, conversation_id: "tg:2:0"}
+    opts = %{swarm_name: "telegram-test", reply_to_message_id: 456}
+
+    assert :ok = DefaultRuntime.bind_session(session, "tg:2:0", [:telegram_sender], opts)
+
+    assert_receive {:object_delivery, "telegram-test", :telegram_sender, :telegram_ingress,
+                    payload}
+
+    assert Jason.decode!(payload) == %{
+             "action" => "turn",
+             "slot" => "telegram_agent_0",
+             "conversation_id" => "tg:2:0",
+             "reply_to_message_id" => 456
+           }
+
+    # no inbound id (operator wake): an unthreaded turn
+    opts = Map.delete(opts, :reply_to_message_id)
+    assert :ok = DefaultRuntime.bind_session(session, "tg:2:0", [:telegram_sender], opts)
+    assert_receive {:object_delivery, _, _, _, payload}
+    refute Map.has_key?(Jason.decode!(payload), "reply_to_message_id")
+  after
+    Process.delete(:genswarms_telegram_test_parent)
+  end
+
+  # End to end with the default protocol: Ingress -> SessionRuntime.Default
+  # (turn over the stubbed ObjectServer) -> Sender, agent replies afterwards.
+  describe "default turn protocol end to end" do
+    setup %{dir: dir} do
+      Process.put(:genswarms_telegram_test_parent, self())
+      Process.put(:genswarms_telegram_send_task_return, :ok)
+      {:ok, fake} = Fake.start_link()
+
+      ingress =
+        Genswarms.Telegram.Objects.Ingress.new(%{
+          client: Fake,
+          client_opts: [fake: fake],
+          store: FileStore,
+          bot_ref: "bot-e2e-#{System.unique_integer([:positive])}",
+          fail_open_without_username?: true,
+          memory_policy: :none,
+          inject_sources: [:tester],
+          wake_sources: [:ops],
+          session_opts: %{swarm_name: "e2e", workspace_root: dir}
+        })
+
+      on_exit(fn -> Process.delete(:genswarms_telegram_send_task_return) end)
+      {:ok, ingress: ingress, sender: Genswarms.Telegram.Objects.Sender.new(%{dry_run: true})}
+    end
+
+    test "two user messages before the answer get two replies, each threaded", ctx do
+      sender =
+        ctx.sender
+        |> e2e_inbound(ctx.ingress, :tester, e2e_update(1, 456))
+        |> e2e_inbound(ctx.ingress, :tester, e2e_update(2, 457))
+        |> e2e_agent_reply("a1")
+        |> e2e_agent_reply("a2")
+
+      assert e2e_threads(sender) == [{"a1", 456}, {"a2", 457}]
+    end
+
+    test "an agent_wake mid-turn neither steals nor unthreads the user reply", ctx do
+      wake = %{"action" => "agent_wake", "conversation_id" => "tg:123:0", "prompt" => "nudge"}
+
+      sender =
+        ctx.sender
+        |> e2e_inbound(ctx.ingress, :tester, e2e_update(1, 456))
+        |> e2e_inbound(ctx.ingress, :ops, wake)
+        |> e2e_agent_reply("user answer")
+        |> e2e_agent_reply("wake answer")
+
+      assert e2e_threads(sender) == [{"user answer", 456}, {"wake answer", nil}]
+    end
+  end
+
+  defp e2e_update(update_id, message_id) do
+    msg = %{
+      "message_id" => message_id,
+      "chat" => %{"id" => 123, "type" => "private"},
+      "from" => %{"id" => 7},
+      "text" => "msg #{message_id}"
+    }
+
+    %{"action" => "inject_update", "update" => %{"update_id" => update_id, "message" => msg}}
+  end
+
+  # Runs one ingress call and forwards every control message it sent the
+  # sender (unbind/turn), in order, before the agent gets to answer.
+  defp e2e_inbound(sender, ingress, from, msg) do
+    Genswarms.Telegram.Objects.Ingress.handle_message(from, msg, ingress)
+    assert_receive {:agent_send_task, "e2e", _slot, _text}
+    e2e_forward(sender)
+  end
+
+  defp e2e_forward(sender) do
+    receive do
+      {:object_delivery, "e2e", :telegram_sender, from, payload} ->
+        {:noreply, sender} =
+          Genswarms.Telegram.Objects.Sender.handle_message(from, payload, sender)
+
+        e2e_forward(sender)
+    after
+      0 -> sender
+    end
+  end
+
+  defp e2e_agent_reply(sender, text) do
+    {:noreply, sender} =
+      Genswarms.Telegram.Objects.Sender.handle_message(
+        :telegram_agent_0,
+        %{"action" => "reply", "text" => text},
+        sender
+      )
+
+    sender
+  end
+
+  defp e2e_threads(sender) do
+    sender.sent
+    |> Enum.filter(&is_map(&1.payload))
+    |> Enum.reverse()
+    |> Enum.map(&{&1.payload.text, get_in(&1.payload, [:reply_parameters, :message_id])})
   end
 
   test "default session runtime reports missing GenSwarms delivery configuration" do
