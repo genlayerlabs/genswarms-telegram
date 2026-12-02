@@ -177,6 +177,22 @@ evaluates `health_rules` — there is no observer that implements the grammar.
 Until one is wired up, `telegram_poller.health_rules` is just data returned
 alongside the numbers.
 
+## Inbound spam guard
+
+Off by default. Set `spam_guard` in ingress config to gate addressed text
+messages after the addressing checks and before any session spawn or delivery:
+
+- `spam_guard: true` — built-in `SpamGuard` defaults (60s window, 6 messages
+  per `{chat_id, user_id}`, 3 repeats of the same normalized text, 3000 chars).
+- `spam_guard: %{window: 60, max_per_min: 6, max_repeat: 3, max_chars: 3_000}`
+  — tune any limit; `0` disables that limit.
+- `spam_guard: fn event -> :pass | {:skip, reason} end` — host policy instead.
+
+Skipped messages never reach the session runtime; they return
+`%{ok: true, skipped: reason}` and fire `on_skipped/4` like other skips
+(`"text_too_long"`, `"per_minute"`, `"repeat"`). Guard state is capped at
+10,000 keys; past that the least-recent half is evicted.
+
 ## Security Model
 
 Agents do not choose Telegram targets. Sender binds an opaque slot to a

@@ -15,6 +15,8 @@
   poller fails to start before calling Telegram. Opt out with `poll_guard: false`.
 - Ingress: optional `callback_namespace` guard; foreign or malformed
   `<prefix>:<key>:<payload>` callbacks are acked and skipped.
+- Ingress: opt-in `spam_guard` (built-in `SpamGuard` limits or a host fun)
+  skips oversized, high-rate and repeated text before session delivery.
 - Sender: add the host-only `handle_agent_reply/4` callback for immutable turn
   context, keeping delayed replies in their original conversation and parent
   after slot reuse without granting the rebound slot edit authority. The reply
