@@ -745,7 +745,11 @@ defmodule Genswarms.Telegram.ClientStoreMemoryTest do
       evicted: %{slot: :telegram_agent_1, conversation_id: "tg:1:0"}
     }
 
-    opts = %{swarm_name: "telegram-test", binding_authority: :custom_ingress}
+    opts = %{
+      swarm_name: "telegram-test",
+      binding_authority: :custom_ingress,
+      binding_protocol: :bind_session
+    }
 
     assert :ok = DefaultRuntime.bind_session(session, "tg:2:0", [:custom_sender], opts)
 
@@ -767,6 +771,32 @@ defmodule Genswarms.Telegram.ClientStoreMemoryTest do
            }
 
     assert_receive {:object_barrier, "telegram-test", :custom_sender}
+  after
+    Process.delete(:genswarms_telegram_test_parent)
+  end
+
+  test "default session runtime binds with a turn carrying the inbound message id" do
+    Process.put(:genswarms_telegram_test_parent, self())
+    session = %{slot: :telegram_agent_0, conversation_id: "tg:2:0"}
+    opts = %{swarm_name: "telegram-test", reply_to_message_id: 456}
+
+    assert :ok = DefaultRuntime.bind_session(session, "tg:2:0", [:telegram_sender], opts)
+
+    assert_receive {:object_delivery, "telegram-test", :telegram_sender, :telegram_ingress,
+                    payload}
+
+    assert Jason.decode!(payload) == %{
+             "action" => "turn",
+             "slot" => "telegram_agent_0",
+             "conversation_id" => "tg:2:0",
+             "reply_to_message_id" => 456
+           }
+
+    # no inbound id (operator wake): an unthreaded turn
+    opts = Map.delete(opts, :reply_to_message_id)
+    assert :ok = DefaultRuntime.bind_session(session, "tg:2:0", [:telegram_sender], opts)
+    assert_receive {:object_delivery, _, _, _, payload}
+    refute Map.has_key?(Jason.decode!(payload), "reply_to_message_id")
   after
     Process.delete(:genswarms_telegram_test_parent)
   end
