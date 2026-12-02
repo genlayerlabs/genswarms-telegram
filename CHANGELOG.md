@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sender: retain native `reply_contexts` in delivery feedback after inbound-cache
+  eviction and held-reply batching, so hosts can acknowledge only completed turns.
 - Sender: optional `track` on `send`/`emit`; on success the requester gets a
   `delivery_sent` message with the Telegram `message_id`.
 - Sender: explicit `emit` action for `emit_sources` (text, buttons, photo or
