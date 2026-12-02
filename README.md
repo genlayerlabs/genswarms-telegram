@@ -560,13 +560,15 @@ calls (1 initial + 14 refreshes).
 ### One reply per turn: `turn`
 
 `turn` is the safer binding message. The binding authority sends it once per
-inbound user turn; it binds the slot like `bind_session` and arms exactly one
-agent reply:
+inbound user turn; it binds the slot like `bind_session`, and each `turn`
+queues one reply allowance (FIFO, bounded, expiring), threaded to its message:
 
-- The first `reply` from the slot (or host `handle_agent_reply/4` completion)
-  goes to the bound conversation, ignoring any `conversation_id` in the payload,
-  and spends the allowance. Optional `reply_to_message_id` threads that reply
-  when it carries no parent of its own.
+- A `reply` from the slot (or host `handle_agent_reply/4` completion) goes to
+  the bound conversation, ignoring any `conversation_id` in the payload, and
+  spends the oldest allowance, threaded to that turn's `reply_to_message_id`.
+  A reply that names a queued `reply_to_message_id` itself spends that entry
+  instead (a `nil` parent counts as not set).
+- Empty or fully redacted replies send nothing and spend nothing.
 - Once the allowances run out, further replies from the slot make no Bot API call:
   they are recorded in `audit` as `{:error, :turn_spent}` and reported via the
   `reply_suppressed` effect with `origin: :turn_clamp`.
@@ -575,7 +577,12 @@ agent reply:
   before the agent answers allow two replies, threaded to the first message
   and then the second. A `turn` without `reply_to_message_id` (for example a
   wake) queues an unthreaded allowance. A `turn` for a different conversation
-  drops the queued ones.
+  drops the queued ones. A repeated `turn` for a message already queued (a
+  retried delivery) adds nothing.
+- Allowances expire after `turn_ttl_ms` (default 600000, 10 minutes; must be
+  a positive integer, checked at boot), so a turn the agent never answered
+  stops threading later replies to the old message.
+- A helper's `slot_reply` never spends the agent's allowance.
 - A `turn` flushes any held reply tail for the conversation first, like
   `typing`. A `typing` and a `turn` for the same inbound message owe one reply,
   whichever arrives first.
