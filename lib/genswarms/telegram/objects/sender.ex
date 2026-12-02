@@ -141,6 +141,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
       slot_prefix: Map.get(config, :slot_prefix, "telegram_agent"),
       slots: restore_bindings(delivery_effects),
       turns: %{},
+      turn_ttl_ms: validate_turn_ttl!(Map.get(config, :turn_ttl_ms, 600_000)),
       send_sources: Map.get(config, :send_sources, [binding_authority]),
       progress_sources: Map.get(config, :progress_sources, [binding_authority]),
       typing_sources: Map.get(config, :typing_sources, [binding_authority]),
@@ -248,12 +249,12 @@ defmodule Genswarms.Telegram.Objects.Sender do
       end
 
     if valid_cid?(cid) and authorized? do
-      case take_turn(from, msg, state) do
+      case take_turn(from, cid, msg, state) do
         {:ok, msg, state} ->
           {:ok, state} = send_text(from, cid, msg, state, :reply)
           {:noreply, state}
 
-        {:spent, state} ->
+        {:drop, state} ->
           {:noreply, state}
       end
     else
@@ -639,12 +640,22 @@ defmodule Genswarms.Telegram.Objects.Sender do
       parent = Map.get(msg, "reply_to_message_id")
       slot = to_string(slot)
 
+      now = monotonic_ms()
+
       # Overlapping turns in one conversation queue (FIFO, bounded, oldest
-      # dropped); a turn for another conversation replaces stale parents.
+      # dropped, expiring after turn_ttl_ms); a turn for another conversation
+      # replaces stale parents. A retried turn (same integer parent) is a no-op.
       queue =
         case Map.get(state.turns, slot) do
-          %{cid: ^cid, queue: q} -> Enum.take(q ++ [parent], -@turn_queue_max)
-          _ -> [parent]
+          %{cid: ^cid, queue: q} ->
+            q = live_turns(q, now, state)
+
+            if is_integer(parent) and List.keymember?(q, parent, 0),
+              do: q,
+              else: Enum.take(q ++ [{parent, now}], -@turn_queue_max)
+
+          _ ->
+            [{parent, now}]
         end
 
       # the turn owes its reply, so the conversation spam window can't hold
@@ -719,9 +730,9 @@ defmodule Genswarms.Telegram.Objects.Sender do
     do: send_progress(from, msg, state)
 
   defp dispatch_authorized(from, %{"action" => "reply"} = msg, state) do
-    case take_turn(from, msg, state) do
+    case take_turn(from, Map.get(state.slots, to_string(from)), msg, state) do
       {:ok, msg, state} -> send_text(from, msg, state, :reply)
-      {:spent, state} -> {:ok, state}
+      {:drop, state} -> {:ok, state}
     end
   end
 
@@ -3966,22 +3977,67 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   # Slots without a `turn` entry (bind_session-only) are never clamped.
-  defp take_turn(from, msg, state) do
+  defp take_turn(from, cid, msg, state) do
     slot = to_string(from)
+    turn = Map.get(state.turns, slot)
 
-    case Map.get(state.turns, slot) do
-      nil ->
+    cond do
+      is_nil(turn) ->
         {:ok, msg, state}
 
-      %{queue: [parent | rest]} = turn ->
-        {:ok, Map.put_new(msg, "reply_to_message_id", parent),
-         %{state | turns: Map.put(state.turns, slot, %{turn | queue: rest})}}
+      # a reply that sends nothing keeps the allowance; skipping send_text also
+      # keeps it from spending `owed`, which would hold the real answer
+      blank_reply?(from, cid, msg, state) ->
+        {:drop, record_send(state, cid, nil, {:error, :empty})}
 
-      %{queue: []} ->
-        cid = Map.get(state.slots, slot)
-        _ = maybe_effect(state, :reply_suppressed, [cid, %{origin: :turn_clamp, from: from}])
-        {:spent, record_send(state, cid, nil, {:error, :turn_spent})}
+      true ->
+        own = Map.get(msg, "reply_to_message_id")
+
+        case pop_turn(live_turns(turn.queue, monotonic_ms(), state), own) do
+          {parent, rest} ->
+            msg = if is_nil(own), do: Map.put(msg, "reply_to_message_id", parent), else: msg
+            {:ok, msg, %{state | turns: Map.put(state.turns, slot, %{turn | queue: rest})}}
+
+          nil ->
+            state = %{state | turns: Map.put(state.turns, slot, %{turn | queue: []})}
+            _ = maybe_effect(state, :reply_suppressed, [cid, %{origin: :turn_clamp, from: from}])
+            {:drop, record_send(state, cid, nil, {:error, :turn_spent})}
+        end
     end
+  end
+
+  defp validate_turn_ttl!(ms) when is_integer(ms) and ms > 0, do: ms
+
+  defp validate_turn_ttl!(other),
+    do: raise(ArgumentError, "turn_ttl_ms must be a positive integer, got: #{inspect(other)}")
+
+  defp live_turns(queue, now, state),
+    do: Enum.filter(queue, fn {_parent, at} -> now - at < state.turn_ttl_ms end)
+
+  # A reply naming a queued parent consumes that entry; otherwise the oldest.
+  defp pop_turn(queue, own) do
+    with {:ok, id} <- parse_message_id(own),
+         {{^id, _at}, rest} <- List.keytake(queue, id, 0) do
+      {id, rest}
+    else
+      _ ->
+        case queue do
+          [{parent, _at} | rest] -> {parent, rest}
+          [] -> nil
+        end
+    end
+  end
+
+  # ponytail: mirrors send_text's emptiness check, so redact_outbound runs
+  # twice for clamped replies; it must stay a pure text transform.
+  defp blank_reply?(from, cid, msg, state) do
+    text =
+      Adapter.call(state.delivery_effects, :redact_outbound, [
+        Map.get(msg, "text", ""),
+        %{conversation_id: cid, origin: :reply, from: from}
+      ])
+
+    String.trim(to_string(text)) == ""
   end
 
   defp agent_like?(from, state), do: String.starts_with?(from, state.slot_prefix <> "_")

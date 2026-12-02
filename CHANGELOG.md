@@ -6,8 +6,9 @@
   `delivery_sent` message with the Telegram `message_id`.
 - Sender: explicit `emit` action for `emit_sources` (text, buttons, photo or
   card to a valid `conversation_id`); bypasses reply turn and spam window.
-- Sender: add the `turn` control message — binds a slot and arms exactly one
-  agent reply until the next `turn`; `bind_session` is unchanged.
+- Sender: add the `turn` control message — binds a slot; each `turn` queues one
+  reply allowance (FIFO, bounded, expiring after `turn_ttl_ms`, default 10
+  minutes), threaded to its message. `bind_session` is unchanged.
 - **Behaviour change** — Session runtime: the default runtime binds with
   `turn` (one reply per routed message, threaded to it). Extra `reply` parts
   within one turn are now DROPPED (audit `:turn_spent`, `reply_suppressed`
