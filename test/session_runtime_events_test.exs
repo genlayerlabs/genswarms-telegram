@@ -1,5 +1,6 @@
 defmodule Genswarms.Telegram.SessionRuntimeEventsTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case
+  @moduletag :capture_log
 
   alias Genswarms.Telegram.SessionRuntime.Default
 
@@ -29,6 +30,7 @@ defmodule Genswarms.Telegram.SessionRuntimeEventsTest do
 
   test "busy, initializing and failed delivery outcomes are reported", %{opts: opts} do
     {:ok, session} = Default.ensure_session("c2", opts)
+    assert_received {:rt, :cold_spawn_started, _, _}
 
     for {result, event} <- [
           {{:error, :inbox_full}, :session_busy},
@@ -50,7 +52,9 @@ defmodule Genswarms.Telegram.SessionRuntimeEventsTest do
     opts = %{opts | deliver: fn _s, _t -> exit(:timeout) end}
 
     assert catch_exit(Default.deliver_to_session(session, "hi", opts)) == :timeout
-    assert_received {:rt, :delivery_failed, %{conversation_id: "c3"}, %{reason: {:exit, :timeout}}}
+
+    assert_received {:rt, :delivery_failed, %{conversation_id: "c3"},
+                     %{reason: {:exit, :timeout}}}
   end
 
   test "hook context carries runtime state, never message text", %{opts: opts} do
@@ -78,5 +82,42 @@ defmodule Genswarms.Telegram.SessionRuntimeEventsTest do
     failing = %{opts | deliver: fn _s, _t -> {:error, :inbox_full} end}
     assert Default.deliver_to_session(session, "hi", failing) == {:error, :inbox_full}
     refute_received {:rt, _, _, _}
+  end
+
+  test "ingress session_opts reach the hook end to end", %{opts: opts} do
+    dir = opts.workspace_root
+    Application.put_env(:genswarms_telegram, :state_dir, dir)
+    on_exit(fn -> Application.delete_env(:genswarms_telegram, :state_dir) end)
+    {:ok, fake} = Genswarms.Telegram.Client.Fake.start_link()
+
+    {:ok, ingress} =
+      Genswarms.Telegram.Objects.Ingress.init(%{
+        bot_token: "token",
+        client: Genswarms.Telegram.Client.Fake,
+        client_opts: [fake: fake],
+        session_opts: %{opts | deliver: fn _s, _t -> {:error, :inbox_full} end},
+        binding_sinks: [],
+        bot_username: "NeutralBot",
+        inject_sources: [:consumer]
+      })
+
+    update = %{
+      "update_id" => 1,
+      "message" => %{
+        "message_id" => 1,
+        "chat" => %{"id" => 77},
+        "from" => %{"id" => 5, "is_bot" => false, "first_name" => "T"},
+        "text" => "hello"
+      }
+    }
+
+    Genswarms.Telegram.Objects.Ingress.handle_message(
+      :consumer,
+      %{"action" => "inject_update", "update" => update},
+      ingress
+    )
+
+    assert_received {:rt, :cold_spawn_started, %{conversation_id: "tg:77:0"}, _}
+    assert_received {:rt, :session_busy, %{conversation_id: "tg:77:0"}, %{reason: :inbox_full}}
   end
 end
