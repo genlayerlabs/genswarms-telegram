@@ -118,10 +118,13 @@ defmodule Genswarms.Telegram.IngressSpamGuardTest do
     {%{"ok" => true}, state} = send_text(state, "one")
     {%{"ok" => true}, state} = send_text(state, "two")
     assert delivered?("one") and delivered?("two")
+    assert_received {:ensure_session, _}
+    assert_received {:ensure_session, _}
 
     {reply, _} = send_text(state, "three")
     assert reply["skipped"] == "per_minute"
     refute delivered?("three")
+    refute_received {:ensure_session, _}
   end
 
   test "repeat skip on normalized duplicates", %{fake: fake} do
@@ -129,10 +132,13 @@ defmodule Genswarms.Telegram.IngressSpamGuardTest do
     {_, state} = send_text(state, "Buy NOW")
     {_, state} = send_text(state, "buy   now")
     assert delivered?("Buy NOW") and delivered?("buy   now")
+    assert_received {:ensure_session, _}
+    assert_received {:ensure_session, _}
 
     {reply, _} = send_text(state, "BUY now")
     assert reply["skipped"] == "repeat"
     refute delivered?("BUY now")
+    refute_received {:ensure_session, _}
   end
 
   test "runs after addressing: unaddressed group chatter does not use the budget",
@@ -155,6 +161,56 @@ defmodule Genswarms.Telegram.IngressSpamGuardTest do
 
     {reply, _} = send_text(state, "good")
     refute reply["skipped"]
+  end
+
+  test "whitespace padding does not bypass max_chars", %{fake: fake} do
+    state = ingress(fake, %{spam_guard: %{max_chars: 10}})
+    {reply, _} = send_text(state, "hi" <> String.duplicate(" ", 20) <> "there")
+    assert reply["skipped"] == "text_too_long"
+    refute_received {:ensure_session, _}
+  end
+
+  test "a crashing host callback fails open", %{fake: fake} do
+    for guard <- [
+          fn _ -> raise "boom" end,
+          fn _ -> throw(:boom) end,
+          fn _ -> exit(:boom) end
+        ] do
+      {reply, _} = send_text(ingress(fake, %{spam_guard: guard}), "hello")
+      refute reply["skipped"]
+      assert delivered?("hello")
+    end
+  end
+
+  test "invalid spam_guard values raise at boot", %{fake: fake} do
+    for bad <- [fn _a, _b -> :pass end, "on", 5, [1, 2], :yes] do
+      assert_raise ArgumentError, fn -> ingress(fake, %{spam_guard: bad}) end
+    end
+
+    assert ingress(fake, %{spam_guard: [max_chars: 5]}).spam_guard.max_chars == 5
+  end
+
+  test "buckets store hashes and stay bounded" do
+    alias Genswarms.Telegram.SpamGuard
+    long = String.duplicate("y", 2_000)
+
+    for {cfg, cap} <- [
+          {%{max_per_min: 0, max_repeat: 3, max_chars: 0}, 100},
+          {%{max_per_min: 0, max_repeat: 0, max_chars: 0}, 100},
+          {%{max_per_min: 5, max_repeat: 0, max_chars: 0}, 5}
+        ] do
+      map =
+        Enum.reduce(1..300, %{}, fn i, acc ->
+          case SpamGuard.eval(acc, "k", long <> "#{i}", 1_000, cfg) do
+            {:pass, m} -> m
+            {:skip, _, m} -> m
+          end
+        end)
+
+      bucket = map["k"]
+      assert length(bucket) <= cap
+      assert Enum.all?(bucket, fn {_t, h} -> is_integer(h) end)
+    end
   end
 
   test "guard state is capped and evicts least-recent buckets first" do
