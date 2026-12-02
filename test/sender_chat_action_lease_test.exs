@@ -247,4 +247,58 @@ defmodule Genswarms.Telegram.SenderChatActionLeaseTest do
     {:noreply, state} = lease(:helper, "stop", state)
     assert Map.has_key?(state.typing, @cid)
   end
+
+  defp bind(state, slot, cid) do
+    {:noreply, state} =
+      Sender.handle_message(
+        :telegram_ingress,
+        %{"action" => "bind_session", "slot" => slot, "conversation_id" => cid},
+        state
+      )
+
+    state
+  end
+
+  test "a bound slot with a non-prefixed name cannot drive another slot's typing" do
+    {fake, state} = boot(chat_action_sources: [:worker_0])
+    state = bind(state, "worker_0", "tg:77:0")
+
+    assert {:reply, body, _} = lease(:worker_0, "start", state)
+    assert body =~ "unauthorized"
+    assert Fake.calls(fake) == []
+  end
+
+  test "stopping one of two leases on a conversation keeps typing for the other" do
+    {_fake, state} = boot()
+    state = bind(state, "telegram_agent_1", @cid)
+
+    {:noreply, state} = lease(:helper, "start", state)
+    {:noreply, state} = lease(:helper, "start", state, %{"slot" => "telegram_agent_1"})
+    {:noreply, state} = lease(:helper, "stop", state)
+    assert Map.has_key?(state.typing, @cid)
+
+    {:noreply, state} = lease(:helper, "stop", state, %{"slot" => "telegram_agent_1"})
+    refute Map.has_key?(state.typing, @cid)
+  end
+
+  @tag timeout: 15_000
+  test "a stale refresh timer from a stopped lease does not tick the new lease" do
+    {fake, state} = boot()
+
+    {:noreply, state} = lease(:helper, "start", state)
+    {:noreply, state} = lease(:helper, "stop", state)
+    {:noreply, state} = lease(:helper, "start", state)
+    assert length(methods(fake)) == 2
+
+    # both the old and the new 4s timers fire; only the live one may refresh
+    state =
+      Enum.reduce(1..2, state, fn _, st ->
+        assert_receive {:typing, @cid, _} = tick, 5_000
+        {:noreply, st} = Sender.handle_info(tick, st)
+        st
+      end)
+
+    assert length(methods(fake)) == 3
+    assert state.typing[@cid] == 14
+  end
 end
