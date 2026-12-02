@@ -64,8 +64,19 @@ defmodule Genswarms.Telegram.CallbackNamespaceTest do
     }
 
     msg = Jason.encode!(%{action: "inject_update", update: update})
-    {:reply, json, _state} = Ingress.handle_message(:tester, msg, state)
-    Jason.decode!(json)
+
+    case Ingress.handle_message(:tester, msg, state) do
+      {:reply, json, _state} -> Jason.decode!(json)
+      other -> other
+    end
+  end
+
+  # host hook that forwards every callback it sees elsewhere
+  defmodule ForwardingEffects do
+    def before_route(%{type: :callback} = event, _meta, st),
+      do: {:send, :elsewhere, %{data: event.data}, st}
+
+    def before_route(event, _meta, st), do: {:cont, event, st}
   end
 
   defp acked?(fake), do: Enum.any?(Fake.calls(fake), &(&1.method == :answer_callback_query))
@@ -93,6 +104,19 @@ defmodule Genswarms.Telegram.CallbackNamespaceTest do
 
     refute_receive {:routed, _}, 50
     assert acked?(fake)
+  end
+
+  test "foreign/malformed callbacks are skipped before before_route can forward them",
+       %{fake: fake} do
+    state = ingress(fake, %{callback_namespace: @ns, inbound_effects: ForwardingEffects})
+
+    assert press(state, "gsns:ws-b:approve:42")["skipped"] == "foreign_callback_namespace"
+    assert press(state, "gsns:")["skipped"] == "malformed_callback_namespace"
+    assert acked?(fake)
+
+    # matching callbacks reach the hook already stripped
+    assert {:send, :elsewhere, json, _} = press(state, "gsns:ws-a:approve:42")
+    assert Jason.decode!(json) == %{"data" => "approve:42"}
   end
 
   test "non-namespaced callbacks keep current behavior", %{fake: fake} do
