@@ -138,6 +138,7 @@ defmodule Genswarms.Telegram.SenderChatActionLeaseTest do
       end)
 
     refute Map.has_key?(state.typing, @cid)
+    assert state.chat_leases == %{}
     # one immediate action + 14 refreshes, then the cap clears it
     assert length(methods(fake)) == 15
   end
@@ -147,5 +148,70 @@ defmodule Genswarms.Telegram.SenderChatActionLeaseTest do
     assert {:reply, body, _} = lease(:helper, "pause", state)
     assert body =~ "invalid_chat_action"
     assert Fake.calls(fake) == []
+  end
+
+  test "an agent slot listed as a source still cannot drive another slot's typing" do
+    {fake, state} = boot(chat_action_sources: [:telegram_agent_1, "telegram_agent_1"])
+
+    {:noreply, state} =
+      Sender.handle_message(
+        :telegram_ingress,
+        %{
+          "action" => "bind_session",
+          "slot" => "telegram_agent_1",
+          "conversation_id" => "tg:77:0"
+        },
+        state
+      )
+
+    for from <- [:telegram_agent_1, "telegram_agent_1"] do
+      assert {:reply, body, _} = lease(from, "start", state)
+      assert body =~ "unauthorized"
+    end
+
+    assert Fake.calls(fake) == []
+  end
+
+  test "a non-string slot is refused instead of crashing" do
+    {fake, state} = boot()
+
+    for slot <- [%{"x" => 1}, [1], 7] do
+      assert {:reply, body, _} = lease(:helper, "start", state, %{"slot" => slot})
+      assert body =~ "invalid_chat_action"
+    end
+
+    assert Fake.calls(fake) == []
+  end
+
+  for action <- ["bind_session", "turn"] do
+    test "#{action} to a different conversation stops the lease" do
+      {_fake, state} = boot()
+      {:noreply, state} = lease(:helper, "start", state)
+
+      {:noreply, state} =
+        Sender.handle_message(
+          :telegram_ingress,
+          %{"action" => unquote(action), "slot" => @slot, "conversation_id" => "tg:66:0"},
+          state
+        )
+
+      refute Map.has_key?(state.typing, @cid)
+      assert state.chat_leases == %{}
+    end
+  end
+
+  test "re-binding to the same conversation keeps the lease" do
+    {_fake, state} = boot()
+    {:noreply, state} = lease(:helper, "start", state)
+
+    {:noreply, state} =
+      Sender.handle_message(
+        :telegram_ingress,
+        %{"action" => "bind_session", "slot" => @slot, "conversation_id" => @cid},
+        state
+      )
+
+    assert state.chat_leases == %{@slot => @cid}
+    assert Map.has_key?(state.typing, @cid)
   end
 end
