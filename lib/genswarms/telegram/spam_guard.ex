@@ -65,10 +65,9 @@ defmodule Genswarms.Telegram.SpamGuard do
   def normalize_text(text),
     do: text |> to_string() |> String.downcase() |> String.split() |> Enum.join(" ")
 
-  # With a rate limit the bucket never exceeds max_per_min (and max_repeat
-  # above it could never fire first); without one, keep a fixed tail.
-  defp entry_cap(%{max_per_min: n}) when n > 0, do: n
-  defp entry_cap(_cfg), do: @max_entries
+  # Keep enough entries to enforce both limits; never fewer than the fixed
+  # tail. With a rate limit on, the bucket stops at max_per_min anyway.
+  defp entry_cap(cfg), do: Enum.max([@max_entries, cfg.max_per_min, cfg.max_repeat])
 
   defp trim_window(bucket, cutoff), do: Enum.filter(bucket, fn {t, _} -> t >= cutoff end)
 

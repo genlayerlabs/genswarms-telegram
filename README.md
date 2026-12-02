@@ -213,8 +213,8 @@ messages after the addressing checks and before any session spawn or delivery:
 Skipped messages never reach the session runtime; they return
 `%{ok: true, skipped: reason}` and fire `on_skipped/4` like other skips
 (`"text_too_long"`, `"per_minute"`, `"repeat"`). Guard state is bounded:
-entries store a text hash, each key keeps at most `max_per_min` entries (100
-when the rate limit is off), and past 10,000 keys the least-recent half is
+entries store a text hash, each key keeps at most the larger of 100,
+`max_per_min` and `max_repeat` entries (both limits must be at most 1000), and past 10,000 keys the least-recent half is
 evicted. `max_chars` counts the raw text. A raising host fun is logged and the
 message passes; any other `spam_guard` value raises at boot.
 
