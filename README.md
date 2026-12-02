@@ -140,15 +140,16 @@ release checks with disposable credentials, because `getUpdates` is single-consu
 per bot token.
 
 With `poll_enabled: true`, `Ingress.init/1` first takes a host-local lock per
-bot token (a Unix-domain socket, abstract on Linux and a file under the system
-temp dir elsewhere, named by a hash of the fingerprint of the token `getUpdates`
-uses, or of `bot_ref` when no token resolves; never the raw token). A second ingress polling the same token on the same host fails to start
-with `{:error, {:poll_locked, key}}` before its first poll. The lock is released
-in `terminate/2`, and by the OS if the owner dies. Any other lock error (temp dir
-not writable, socket path too long) is logged and polling continues without the
-guard. `poll_enabled: false` (webhook-only, injected updates) takes no lock; set
-`poll_guard: false` to opt out for custom poller setups. Pollers on other hosts
-still surface only as `conflict_count`.
+bot token: a Unix-domain socket, abstract on Linux and a file in `/tmp`
+elsewhere (never under `TMPDIR`, so every process on the host agrees), named by
+a hash of the fingerprint of the token `getUpdates` uses, or of `bot_ref` when
+no token resolves; never the raw token. A second ingress polling the same token
+on the same host fails to start with `{:error, {:poll_locked, key}}` before its
+first poll. The lock is released in `terminate/2`, and by the OS if the owner
+dies. Any other lock error (lock dir not writable) is logged and polling
+continues without the guard. `poll_enabled: false` (webhook-only, injected
+updates) takes no lock; set `poll_guard: false` to opt out for custom poller
+setups. Pollers on other hosts still surface only as `conflict_count`.
 
 ## Poller health
 

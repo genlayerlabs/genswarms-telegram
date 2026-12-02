@@ -10,8 +10,9 @@ defmodule Genswarms.Telegram.PollGuard do
 
   On Linux the socket lives in the abstract namespace: no file, freed by the
   kernel on close, and a bind fails while another process holds it, so
-  exclusion is guaranteed. Elsewhere (macOS dev hosts) it is a socket file: a
-  dead one is cleared by stale recovery, which keeps a narrow race when several
+  exclusion is guaranteed. Elsewhere (macOS dev hosts) it is a socket file in
+  `/tmp` (fixed, never `TMPDIR`, so every process on the host agrees): a dead
+  one is cleared by stale recovery, which keeps a narrow race when several
   pollers start at the same instant right after a crash.
 
   Host-local only: pollers on different machines are not detected (Telegram's
@@ -22,14 +23,17 @@ defmodule Genswarms.Telegram.PollGuard do
 
   @doc "Lock socket name for a key (hashed; never contains a token)."
   def path(key) do
-    # hashed so a long configured bot_ref stays under the ~104-byte socket path limit
-    file =
-      Path.join(
-        System.tmp_dir!(),
-        "genswarms-telegram-poll-#{BotRef.from_token(to_string(key))}.sock"
-      )
+    name = "genswarms-telegram-poll-#{BotRef.from_token(to_string(key))}.sock"
 
-    if match?({:unix, :linux}, :os.type()), do: <<0>> <> file, else: file
+    # Identity is the key alone: never TMPDIR or other per-process env, or two
+    # pollers with different environments would both get a lock.
+    if match?({:unix, :linux}, :os.type()) do
+      <<0>> <> name
+    else
+      # fixed host-wide dir (short, under the ~104-byte socket path limit);
+      # :poll_lock_dir app env exists only so tests can break it
+      Path.join(Application.get_env(:genswarms_telegram, :poll_lock_dir, "/tmp"), name)
+    end
   end
 
   @doc "Take the lock for `bot_ref`, owned by the calling process."

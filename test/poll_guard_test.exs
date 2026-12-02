@@ -154,27 +154,46 @@ defmodule Genswarms.Telegram.PollGuardTest do
   end
 end
 
-defmodule Genswarms.Telegram.PollGuardFailOpenTest do
-  # mutates TMPDIR, so not async
+defmodule Genswarms.Telegram.PollGuardEnvTest do
+  # mutates TMPDIR and app env, so not async
   use ExUnit.Case, async: false
 
   alias Genswarms.Telegram.Objects.Ingress
 
+  defp put_tmpdir(dir) do
+    File.mkdir_p!(dir)
+    System.put_env("TMPDIR", dir)
+  end
+
   setup do
     old = System.get_env("TMPDIR")
-    long = Path.join(System.tmp_dir!(), String.duplicate("d", 120))
-    File.mkdir_p!(long)
+    base = Path.join(System.tmp_dir!(), "gst-env-#{System.unique_integer([:positive])}")
 
     on_exit(fn ->
       if old, do: System.put_env("TMPDIR", old), else: System.delete_env("TMPDIR")
-      File.rm_rf(long)
+      Application.delete_env(:genswarms_telegram, :poll_lock_dir)
+      File.rm_rf(base)
     end)
 
-    System.put_env("TMPDIR", long)
-    :ok
+    {:ok, base: base}
   end
 
-  test "a lock environment error (socket path too long) fails open and still polls" do
+  test "the lock ignores TMPDIR: same token under different TMPDIRs is refused", %{base: base} do
+    config = %{bot_token: "#{System.unique_integer([:positive])}:t", poll_enabled: true}
+    put_tmpdir(Path.join(base, "a"))
+    {:ok, state} = Ingress.init(config)
+    put_tmpdir(Path.join(base, "b"))
+    assert {:error, {:poll_locked, _}} = Ingress.init(config)
+    Ingress.terminate(:shutdown, state)
+  end
+
+  # Linux abstract sockets have no directory, so there is no environment
+  # failure to provoke there.
+  if match?({:unix, :linux}, :os.type()),
+    do: @tag(skip: "abstract sockets have no lock directory to break")
+
+  test "an unusable lock directory fails open and still polls", %{base: base} do
+    Application.put_env(:genswarms_telegram, :poll_lock_dir, Path.join(base, "missing"))
     config = %{bot_token: "#{System.unique_integer([:positive])}:t", poll_enabled: true}
 
     log =
