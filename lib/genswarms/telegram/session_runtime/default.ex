@@ -6,6 +6,10 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
   provide a `:deliver` function for tests, or provide `:swarm_name` plus an
   `:agent_template` to spawn and deliver through GenSwarms when those modules are
   available.
+
+  The conversation ID is injected into the agent env as `:conversation_env`
+  (default `GENSWARMS_TELEGRAM_CONVERSATION_ID`). Set
+  `inject_conversation_env: false` to omit it; binding still uses the host ID.
   """
 
   @behaviour Genswarms.Telegram.SessionRuntime

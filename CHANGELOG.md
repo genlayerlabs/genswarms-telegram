@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Session runtime: `session_opts.inject_conversation_env: false` keeps the raw
+  conversation ID out of agent environments; `priv/reply.sh` no longer needs it.
 - Sender: add the host-only `handle_agent_reply/4` callback for immutable turn
   context, keeping delayed replies in their original conversation and parent
   after slot reuse without granting the rebound slot edit authority. The reply
