@@ -66,6 +66,34 @@ defmodule Genswarms.Telegram.SessionRuntimeEventsTest do
     refute inspect({session_arg, ctx}) =~ "secret user text"
   end
 
+  test "failure reasons are classified, never leaking call args or text", %{opts: opts} do
+    {:ok, session} = Default.ensure_session("c7", opts)
+    text = "secret user text"
+    call = {GenServer, :call, [{:via, Registry, {:r, :slot}}, {:send_task, text, nil}, 5000]}
+
+    for {deliver, expected} <- [
+          {fn _s, t ->
+             exit({:timeout, put_elem(call, 2, [:via, {:send_task, t, nil}, 5000])})
+           end, {:exit, :timeout}},
+          {fn _s, _t -> exit({:noproc, call}) end, {:exit, :noproc}},
+          {fn _s, _t -> exit({%{text: text}, call}) end, {:exit, :error}},
+          {fn _s, t -> {:error, {:send_failed, t}} end, :send_failed},
+          {fn _s, t -> {:error, t} end, :error}
+        ] do
+      o = %{opts | deliver: deliver}
+
+      try do
+        Default.deliver_to_session(session, text, o)
+      catch
+        :exit, _ -> :ok
+      end
+
+      assert_received {:rt, :delivery_failed, session_arg, ctx}
+      assert ctx == %{reason: expected}
+      refute inspect({session_arg, ctx}) =~ text
+    end
+  end
+
   test "a crashing hook never breaks the runtime", %{opts: opts} do
     opts = %{opts | runtime_events: fn _, _, _ -> raise "boom" end}
     assert {:ok, session} = Default.ensure_session("c5", opts)
