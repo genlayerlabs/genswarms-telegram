@@ -134,4 +134,42 @@ defmodule Genswarms.Telegram.SlotReplyValidatorsTest do
 
     assert Fake.calls(fake) == []
   end
+
+  test "a throwing or exiting validator rejects instead of crashing the sender" do
+    for validator <- [fn _ -> throw(:nope) end, fn _ -> exit(:timeout) end] do
+      {fake, state} =
+        state(%{slot_reply_sources: [:helper], slot_reply_validators: %{helper: validator}})
+
+      assert {:reply, body, _state} = slot_reply(state, :helper, "hello")
+      assert Jason.decode!(body)["error"] == ":invalid_slot_reply"
+      assert Fake.calls(fake) == []
+    end
+  end
+
+  test "validators config accepts a keyword list or nil and rejects bad shapes at boot" do
+    {fake, state} =
+      state(%{slot_reply_sources: [:helper], slot_reply_validators: [helper: fn _ -> false end]})
+
+    assert {:reply, _body, _state} = slot_reply(state, :helper, "hello")
+    assert Fake.calls(fake) == []
+
+    {fake, state} = state(%{slot_reply_sources: [:helper], slot_reply_validators: nil})
+    assert {:noreply, _state} = slot_reply(state, :helper, "hello")
+    assert length(Fake.calls(fake)) == 1
+
+    for bad <- ["nope", %{helper: fn _a, _b -> true end}, %{helper: {Guard, :x}}] do
+      assert_raise ArgumentError, fn -> state(%{slot_reply_validators: bad}) end
+    end
+  end
+
+  test "validator keys match sources regardless of atom or string form" do
+    {fake, state} =
+      state(%{
+        slot_reply_sources: [:helper],
+        slot_reply_validators: %{"helper" => fn _ -> false end}
+      })
+
+    assert {:reply, _body, _state} = slot_reply(state, :helper, "hello")
+    assert Fake.calls(fake) == []
+  end
 end
