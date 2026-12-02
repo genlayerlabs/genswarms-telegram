@@ -88,14 +88,14 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
         end
       catch
         :exit, reason ->
-          emit(opts, :delivery_failed, session, %{reason: {:exit, reason}})
+          emit(opts, :delivery_failed, session, %{reason: {:exit, classify(reason)}})
           exit(reason)
       end
 
     case result do
       {:error, :inbox_full} -> emit(opts, :session_busy, session, %{reason: :inbox_full})
       {:error, :agent_initializing = r} -> emit(opts, :delivery_delayed, session, %{reason: r})
-      {:error, reason} -> emit(opts, :delivery_failed, session, %{reason: reason})
+      {:error, reason} -> emit(opts, :delivery_failed, session, %{reason: classify(reason)})
       _ -> :ok
     end
 
@@ -134,6 +134,12 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
         :ok
     end
   end
+
+  # Hook contexts get a short atom only: raw failure terms can carry the
+  # message text (a GenServer.call exit embeds the call's arguments).
+  defp classify(reason) when is_atom(reason), do: reason
+  defp classify({tag, _}) when is_atom(tag), do: tag
+  defp classify(_reason), do: :error
 
   defp maybe_spawn_agent(_session, %{agent_template: nil}), do: :ok
   defp maybe_spawn_agent(_session, opts) when not is_map_key(opts, :agent_template), do: :ok
