@@ -561,8 +561,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
     # queue is not stuck — but `poll_failures` is the health signal the host
     # reads through `notify_health_sink/1`, and silently absorbing crashes here
     # would zero the one counter that makes this class of fault visible.
-    status =
-      if Map.get(state, :crashed_updates, 0) > 0, do: {:error, :update_crashed}, else: status
+    status = if Map.get(state, :crashed_updates, 0) > 0, do: {:error, :update_crashed}, else: status
 
     state =
       if status == :ok do
