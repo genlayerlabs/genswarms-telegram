@@ -8,7 +8,10 @@
   webhook opts). Default `:forum_topics_only` keeps ordinary group replies in
   thread `0` (only `is_topic_message` keeps its thread); `:telegram_strict`
   uses `message_thread_id` whenever present; a 1-arity function lets the host
-  normalize. Messages and callback queries share the rule.
+  normalize (must return a non-negative integer or integer string; a raise or
+  bad return logs and falls back to `:forum_topics_only`). Messages and
+  callback queries share the rule. Ingress validates the mode at boot and also
+  accepts the two modes as strings.
 - Ingress: `status` reports `poll_enabled` and `last_error` (set on poll
   errors and task crashes, cleared on success).
 - Session runtime: `session_opts.inject_conversation_env: false` keeps the raw

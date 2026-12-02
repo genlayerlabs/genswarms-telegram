@@ -3,6 +3,8 @@ defmodule Genswarms.Telegram.Parser do
   Normalize Telegram update maps into transport events.
   """
 
+  require Logger
+
   alias Genswarms.Telegram.ConversationId
 
   @text_media ~w(animation audio document photo sticker video video_note voice contact dice game location poll venue)
@@ -18,8 +20,13 @@ defmodule Genswarms.Telegram.Parser do
         (`is_topic_message`) keep their thread; ordinary group replies
         collapse to thread `"0"`.
       * `:telegram_strict` — use `message_thread_id` whenever present.
-      * a 1-arity function — receives the raw Telegram message map and
-        returns the thread id.
+      * a 1-arity function — receives the raw Telegram message map and must
+        return a non-negative integer (or integer string) thread id, `0` for
+        the main conversation. A raise or any other return is logged and
+        falls back to `:forum_topics_only`.
+
+  `Genswarms.Telegram.Objects.Ingress` validates the mode once at boot via
+  `thread_mode!/1`; here an unknown mode raises `ArgumentError`.
   """
   def parse_update(update, opts \\ [])
   def parse_update(%{"edited_message" => _}, _opts), do: :ignore
@@ -144,10 +151,60 @@ defmodule Genswarms.Telegram.Parser do
   defp session_thread_id(message, :telegram_strict),
     do: Map.get(message, "message_thread_id", "0")
 
-  defp session_thread_id(message, fun) when is_function(fun, 1), do: fun.(message)
+  defp session_thread_id(message, fun) when is_function(fun, 1) do
+    result =
+      try do
+        {:ok, fun.(message)}
+      catch
+        kind, reason -> {kind, reason}
+      end
+
+    case result do
+      {:ok, id} when is_integer(id) and id >= 0 ->
+        id
+
+      {:ok, id} when is_binary(id) ->
+        case Integer.parse(id) do
+          {n, ""} when n >= 0 -> id
+          _ -> host_thread_fallback(message, result)
+        end
+
+      _ ->
+        host_thread_fallback(message, result)
+    end
+  end
 
   defp session_thread_id(_message, mode),
     do: raise(ArgumentError, "unknown :thread_mode #{inspect(mode)}")
+
+  # Only a bad return/raise is logged, never the message (it carries user text).
+  defp host_thread_fallback(message, result) do
+    Logger.warning(
+      "telegram thread_mode function failed, using forum_topics_only: " <>
+        inspect(result, limit: 5, printable_limit: 80)
+    )
+
+    session_thread_id(message, :forum_topics_only)
+  end
+
+  @doc """
+  Validate a `:thread_mode` value once (e.g. at boot). Accepts `nil`,
+  `:forum_topics_only`, `:telegram_strict` (atoms or strings, for JSON
+  config) or a 1-arity function; raises `ArgumentError` otherwise.
+  """
+  def thread_mode!(nil), do: :forum_topics_only
+  def thread_mode!(mode) when mode in [:forum_topics_only, :telegram_strict], do: mode
+  def thread_mode!("forum_topics_only"), do: :forum_topics_only
+  def thread_mode!("telegram_strict"), do: :telegram_strict
+  def thread_mode!(fun) when is_function(fun, 1), do: fun
+
+  def thread_mode!(mode),
+    do:
+      raise(
+        ArgumentError,
+        "invalid :thread_mode #{inspect(mode)}; expected :forum_topics_only, " <>
+          ":telegram_strict or a 1-arity function"
+      )
 
   defp text_from_message(%{"text" => text}) when is_binary(text), do: {:text, text}
   defp text_from_message(%{"caption" => caption}) when is_binary(caption), do: {:text, caption}
