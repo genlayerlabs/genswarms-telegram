@@ -585,8 +585,12 @@ queues one reply allowance (FIFO, bounded, expiring), threaded to its message:
   wake) queues an unthreaded allowance. A `turn` for a different conversation
   drops the queued ones. A repeated `turn` for a message already queued (a
   retried delivery) adds nothing.
-- Entries dropped by the bound or by expiry also give back the owed reply they
-  counted, so typing stops once the remaining turns are answered.
+- Each queued allowance counts as exactly one owed reply in its conversation,
+  so the spam window never holds its answer. An allowance that is answered,
+  expires, falls off the bound, or is cleared (a `turn` for another
+  conversation, `bind_session`, `unbind_session`) gives that owed reply back,
+  so typing stops once the remaining turns are answered. A retried `turn`
+  whose allowance had expired counts again.
 - Allowances expire after `turn_ttl_ms` (default 600000, 10 minutes; must be
   a positive integer, checked at boot), so a turn the agent never answered
   stops threading later replies to the old message.
