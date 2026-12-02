@@ -102,7 +102,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
   # keeps the PRE-call state on a raise during send-many fan-out), the ref can
   # outlive its finished task — and since re-arming happens only in the result
   # and :DOWN paths, dropping the tick here would kill polling forever: a dead
-  # poller inside a live object (genmochi prod, 2026-08-21). Reap and repoll.
+  # poller inside a live object (seen in production, 2026-08-21). Reap and repoll.
   def handle_info(:poll, %{poll_ref: ref} = state) when is_reference(ref) do
     pid = Map.get(state, :poll_pid)
 
