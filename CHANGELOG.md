@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sender: explicit `emit` action for `emit_sources` (text, buttons, photo or
+  card to a valid `conversation_id`); bypasses reply turn and spam window.
 - Parser/Ingress: `thread_mode` option (`parse_update/2`, ingress config,
   webhook opts). Default `:forum_topics_only` keeps ordinary group replies in
   thread `0` (only `is_topic_message` keeps its thread); `:telegram_strict`

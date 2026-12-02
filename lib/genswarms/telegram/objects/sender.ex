@@ -176,7 +176,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
   def interface do
     %{
       actions:
-        ~w(reply send send_batch progress typing bind_session unbind_session audit slot_reply capabilities examples validate_card stream_text answer_callback answer_web_app answer_inline_query answer_guest_query save_prepared_inline_message save_prepared_keyboard_button get_user_chat_boosts get_business_connection get_managed_bot_token replace_managed_bot_token get_managed_bot_access_settings set_managed_bot_access_settings get_user_personal_chat_messages set_my_commands delete_my_commands get_my_commands set_my_name get_my_name set_my_description get_my_description set_my_short_description get_my_short_description set_my_profile_photo remove_my_profile_photo set_chat_menu_button get_chat_menu_button set_my_default_administrator_rights get_my_default_administrator_rights create_invoice_link answer_shipping_query answer_pre_checkout_query get_my_star_balance get_star_transactions get_available_gifts send_gift gift_premium_subscription get_business_account_star_balance transfer_business_account_stars get_business_account_gifts get_user_gifts get_chat_gifts convert_gift_to_stars upgrade_gift transfer_gift verify_user verify_chat remove_user_verification remove_chat_verification read_business_message delete_business_messages set_business_account_name set_business_account_username set_business_account_bio set_business_account_profile_photo remove_business_account_profile_photo set_business_account_gift_settings approve_suggested_post decline_suggested_post set_passport_data_errors set_game_score get_game_high_scores refund_star_payment edit_user_star_subscription post_story repost_story edit_story delete_story send_card stream_card edit_card edit_message edit_caption edit_media edit_live_location stop_live_location edit_checklist edit_reply_markup stop_poll copy_message copy_messages forward_message forward_messages delete_message delete_messages send_media send_video_note send_live_photo send_sticker send_media_group send_paid_media send_poll send_checklist send_invoice send_game send_location send_venue send_contact send_dice send_chat_action set_reaction send_rich_raw) ++
+        ~w(reply send emit send_batch progress typing bind_session unbind_session audit slot_reply capabilities examples validate_card stream_text answer_callback answer_web_app answer_inline_query answer_guest_query save_prepared_inline_message save_prepared_keyboard_button get_user_chat_boosts get_business_connection get_managed_bot_token replace_managed_bot_token get_managed_bot_access_settings set_managed_bot_access_settings get_user_personal_chat_messages set_my_commands delete_my_commands get_my_commands set_my_name get_my_name set_my_description get_my_description set_my_short_description get_my_short_description set_my_profile_photo remove_my_profile_photo set_chat_menu_button get_chat_menu_button set_my_default_administrator_rights get_my_default_administrator_rights create_invoice_link answer_shipping_query answer_pre_checkout_query get_my_star_balance get_star_transactions get_available_gifts send_gift gift_premium_subscription get_business_account_star_balance transfer_business_account_stars get_business_account_gifts get_user_gifts get_chat_gifts convert_gift_to_stars upgrade_gift transfer_gift verify_user verify_chat remove_user_verification remove_chat_verification read_business_message delete_business_messages set_business_account_name set_business_account_username set_business_account_bio set_business_account_profile_photo remove_business_account_profile_photo set_business_account_gift_settings approve_suggested_post decline_suggested_post set_passport_data_errors set_game_score get_game_high_scores refund_star_payment edit_user_star_subscription post_story repost_story edit_story delete_story send_card stream_card edit_card edit_message edit_caption edit_media edit_live_location stop_live_location edit_checklist edit_reply_markup stop_poll copy_message copy_messages forward_message forward_messages delete_message delete_messages send_media send_video_note send_live_photo send_sticker send_media_group send_paid_media send_poll send_checklist send_invoice send_game send_location send_venue send_contact send_dice send_chat_action set_reaction send_rich_raw) ++
           @utility_actions ++ @chat_admin_actions ++ @sticker_actions ++ ~w(chat_action)
     }
   end
@@ -499,6 +499,18 @@ defmodule Genswarms.Telegram.Objects.Sender do
       else: {:error, :unauthorized_action}
   end
 
+  # Explicit proactive send: only `emit_sources` (never agent slots), and the
+  # payload must name a valid conversation. Not a reply: no owed/spam window.
+  defp authorize_plumbing_action(from, :emit, msg, state) do
+    if emitter?(from, state) do
+      with {:ok, cid} <- direct_target(from, Map.get(msg, "conversation_id"), [from]) do
+        {:ok, %{class: :plumbing, emitter: true, target: cid}}
+      end
+    else
+      {:error, :unauthorized_target}
+    end
+  end
+
   defp authorize_plumbing_action(from, :send_batch, _msg, state) do
     if from in state.batch_sources,
       do: {:ok, %{class: :plumbing}},
@@ -592,6 +604,12 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
   defp dispatch_authorized(from, %{"action" => "send"} = msg, state),
     do: send_text(from, msg, state, :proactive)
+
+  defp dispatch_authorized(from, %{"action" => "emit", "card" => _} = msg, state),
+    do: send_card(from, msg, state, :emit)
+
+  defp dispatch_authorized(from, %{"action" => "emit"} = msg, state),
+    do: send_text(from, msg, state, :emit)
 
   defp dispatch_authorized(from, %{"action" => "capabilities"}, state),
     do: {:reply, %{ok: true, capabilities: capabilities_for(from, state)}, state}

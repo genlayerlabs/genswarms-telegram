@@ -9,6 +9,9 @@ defmodule Genswarms.Telegram.SenderEmitActionTest do
   @slot "telegram_agent_0"
 
   defmodule Effects do
+    def before_send(_payload, _ctx), do: :ok
+    def after_send(_payload, _response, _ctx), do: :ok
+    def delivery_failed(_payload, _reason, _ctx), do: :ok
     def redact_outbound(text, _meta, _ctx), do: text
 
     def after_delivery(delivery, _outcome, meta, %{test_pid: pid}),
@@ -17,7 +20,7 @@ defmodule Genswarms.Telegram.SenderEmitActionTest do
     def action_refused(from, meta, %{test_pid: pid}), do: send(pid, {:refused, from, meta})
   end
 
-  defp state(opts \\ []) do
+  defp state(opts) do
     {:ok, fake} = Fake.start_link()
 
     config =

@@ -288,6 +288,7 @@ Sender:
 - `{"action":"reply","text":"...","reply_to_message_id":123}`
 - `{"action":"send","conversation_id":"tg:123:0","text":"..."}`
 - `{"action":"send","conversation_id":"tg:123:0","text":"Choose","reply_markup":{"keyboard":[["Yes","No"]],"resize_keyboard":true}}`
+- `{"action":"emit","conversation_id":"tg:123:0","text":"Status updated","buttons":[]}` (`emit_sources` only; also takes `photo` or `card`)
 - `{"action":"send_batch","recipients":[{"conversation_id":"tg:123:0"}],"text":"..."}`
 - `{"action":"progress","text":"...","conversation_id":"tg:123:0"}`
 - `{"action":"typing","conversation_id":"tg:123:0","message_id":123}`
@@ -426,6 +427,13 @@ conversations directly.
   workflow status) supplies a valid `conversation_id` for proactive delivery
   on the send path (`send`, `send_card`, media, ...). It grants nothing else:
   no `progress`, `slot_reply`, deletes or operator actions.
+- **Explicit emits**: the `emit` action is the auditable form of the above.
+  Only `emit_sources` may use it (`send_sources` alone is not enough), the
+  payload must carry a valid `conversation_id`, and it takes `text`, optional
+  `buttons`, `photo` or `card`. It renders through the normal send path
+  (formatting, chunking, parse-error fallback, delivery hooks with
+  `origin: :emit`) but is not an agent reply: it never consumes a pending
+  reply turn and is never held by the reply spam window.
 
 `emit_sources` entries are compared as strings, so `:reminders` and
 `"reminders"` match either way. Agent slot names never qualify, even if listed.
