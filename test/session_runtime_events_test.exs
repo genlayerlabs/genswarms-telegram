@@ -89,13 +89,20 @@ defmodule Genswarms.Telegram.SessionRuntimeEventsTest do
     Application.put_env(:genswarms_telegram, :state_dir, dir)
     on_exit(fn -> Application.delete_env(:genswarms_telegram, :state_dir) end)
     {:ok, fake} = Genswarms.Telegram.Client.Fake.start_link()
+    test_pid = self()
 
     {:ok, ingress} =
       Genswarms.Telegram.Objects.Ingress.init(%{
         bot_token: "token",
         client: Genswarms.Telegram.Client.Fake,
         client_opts: [fake: fake],
-        session_opts: %{opts | deliver: fn _s, _t -> {:error, :inbox_full} end},
+        session_opts: %{
+          opts
+          | deliver: fn _s, _t ->
+              send(test_pid, :delivered)
+              {:error, :inbox_full}
+            end
+        },
         binding_sinks: [],
         bot_username: "NeutralBot",
         inject_sources: [:consumer]
@@ -117,7 +124,20 @@ defmodule Genswarms.Telegram.SessionRuntimeEventsTest do
       ingress
     )
 
-    assert_received {:rt, :cold_spawn_started, %{conversation_id: "tg:77:0"}, _}
-    assert_received {:rt, :session_busy, %{conversation_id: "tg:77:0"}, %{reason: :inbox_full}}
+    # Strict mailbox order: assert_received/assert_receive scan the whole
+    # mailbox, so only an ordered list proves cold spawn precedes delivery.
+    assert [
+             {:rt, :cold_spawn_started, %{conversation_id: "tg:77:0"}, _},
+             :delivered,
+             {:rt, :session_busy, %{conversation_id: "tg:77:0"}, %{reason: :inbox_full}}
+           ] = drain()
+  end
+
+  defp drain do
+    receive do
+      msg when msg == :delivered or elem(msg, 0) == :rt -> [msg | drain()]
+    after
+      0 -> []
+    end
   end
 end
