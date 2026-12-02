@@ -61,6 +61,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
       last_poll_ok_ms: nil,
       conflict_count: 0,
       poll_health_sink: Map.get(config, :poll_health_sink),
+      callback_namespace:
+        Genswarms.Telegram.CallbackNamespace.normalize(Map.get(config, :callback_namespace)),
       allowed_updates:
         Map.get(config, :allowed_updates, [
           "message",
@@ -358,7 +360,15 @@ defmodule Genswarms.Telegram.Objects.Ingress do
   defp handle_event(%{type: :callback, callback_query_id: id} = event, state) do
     _ = Client.answer_callback_query(state.client, %{callback_query_id: id}, client_opts(state))
     _ = maybe_upsert_identity(state, event)
-    route_command(:callback, event, state)
+
+    case Genswarms.Telegram.CallbackNamespace.classify(
+           Map.get(event, :data),
+           state.callback_namespace
+         ) do
+      {:ok, data} -> route_command(:callback, Map.put(event, :data, data), state)
+      :foreign -> skip_event(event, "foreign_callback_namespace", state)
+      :malformed -> skip_event(event, "malformed_callback_namespace", state)
+    end
   end
 
   defp handle_event(%{type: :non_text} = event, state) do
@@ -561,7 +571,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
     # queue is not stuck — but `poll_failures` is the health signal the host
     # reads through `notify_health_sink/1`, and silently absorbing crashes here
     # would zero the one counter that makes this class of fault visible.
-    status = if Map.get(state, :crashed_updates, 0) > 0, do: {:error, :update_crashed}, else: status
+    status =
+      if Map.get(state, :crashed_updates, 0) > 0, do: {:error, :update_crashed}, else: status
 
     state =
       if status == :ok do
