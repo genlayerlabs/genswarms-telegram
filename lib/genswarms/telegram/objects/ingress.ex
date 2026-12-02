@@ -55,6 +55,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
       # backpressure: at most this many NEW conversations (each = one agent
       # spawn) opened per poll; the rest stay queued in Telegram for next cycle
       max_new_sessions_per_poll: Map.get(config, :max_new_sessions_per_poll, 8),
+      thread_mode: Map.get(config, :thread_mode, :forum_topics_only),
       poll_ref: nil,
       poll_pid: nil,
       poll_failures: 0,
@@ -303,7 +304,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
       {:ok, %{ok: true, duplicate: true}, state}
     else
       result =
-        case Parser.parse_update(update) do
+        case Parser.parse_update(update, thread_mode: state.thread_mode) do
           {:ok, event} -> handle_event_with_effects(event, state)
           :ignore -> {:ok, %{ok: true, ignored: true}, state}
           {:error, reason} -> {:error, reason, state}
