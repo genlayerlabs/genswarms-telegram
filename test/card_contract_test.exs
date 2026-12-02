@@ -84,10 +84,20 @@ defmodule Genswarms.Telegram.CardContractTest do
       assert html =~ "<b>Step.</b> plain text after it.", kind
     end
 
-    assert {:error, [%{path: "card.blocks[0].items[0].text[0].kind"}]} =
+    assert {:error, [%{path: "card.blocks[0].items[0][0].kind"}]} =
              Card.validate(%{
                "blocks" => [
                  %{"kind" => "list", "items" => [[%{"kind" => "nope", "text" => "x"}]]}
+               ]
+             })
+
+    assert {:error, [%{path: "card.blocks[0].items[0].text[0].kind"}]} =
+             Card.validate(%{
+               "blocks" => [
+                 %{
+                   "kind" => "list",
+                   "items" => [%{"text" => [%{"kind" => "nope", "text" => "x"}]}]
+                 }
                ]
              })
 

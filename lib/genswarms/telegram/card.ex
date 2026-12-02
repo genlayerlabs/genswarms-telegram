@@ -894,7 +894,8 @@ defmodule Genswarms.Telegram.Card do
     items
     |> Enum.with_index()
     |> Enum.reduce(errors, fn {item, idx}, acc ->
-      validate_inline(acc, item_text(item), "#{path}[#{idx}].text")
+      field = if is_map(item), do: ".text", else: ""
+      validate_inline(acc, item_text(item), "#{path}[#{idx}]#{field}")
     end)
   end
 
