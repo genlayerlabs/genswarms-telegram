@@ -66,13 +66,37 @@ defmodule Genswarms.Telegram.ParserThreadModeTest do
   end
 
   test "a host callback normalizes messages and callbacks alike" do
-    opts = [
-      thread_mode: fn msg -> if msg["message_thread_id"] == 42, do: "support", else: "0" end
-    ]
+    opts = [thread_mode: fn msg -> if msg["message_thread_id"] == 42, do: 7, else: "0" end]
 
     assert cid(message(@reply), opts) == "tg:-1003762806404:0"
-    assert cid(message(@topic), opts) == "tg:-1003762806404:support"
-    assert cid(callback(@topic), opts) == "tg:-1003762806404:support"
+    assert cid(message(@topic), opts) == "tg:-1003762806404:7"
+    assert cid(callback(@topic), opts) == "tg:-1003762806404:7"
+  end
+
+  test "a raising host callback falls back to forum topics only" do
+    for bad <- [fn _ -> raise "boom" end, fn _ -> throw(:boom) end, fn _ -> exit(:boom) end] do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert cid(message(@reply), thread_mode: bad) == "tg:-1003762806404:0"
+          assert cid(callback(@topic), thread_mode: bad) == "tg:-1003762806404:42"
+        end)
+
+      assert log =~ "thread_mode"
+    end
+  end
+
+  test "an invalid host callback return falls back to forum topics only" do
+    for ret <- ["support", -1, "-3", nil, 1.5, "12abc"] do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert cid(message(@reply), thread_mode: fn _ -> ret end) == "tg:-1003762806404:0"
+          assert cid(message(@topic), thread_mode: fn _ -> ret end) == "tg:-1003762806404:42"
+        end)
+
+      assert log =~ "thread_mode"
+    end
+
+    assert cid(message(@reply), thread_mode: fn _ -> "12" end) == "tg:-1003762806404:12"
   end
 
   test "an unknown mode is rejected instead of silently falling back" do
@@ -86,6 +110,26 @@ defmodule Genswarms.Telegram.ParserThreadModeTest do
 
     assert {:ok, %{conversation_id: "tg:-1003762806404:5123"}} =
              Webhook.parse(body, %{}, thread_mode: :telegram_strict)
+  end
+
+  test "ingress validates thread_mode once at boot" do
+    base = %{bot_token: "1:x"}
+    assert Ingress.new(base).thread_mode == :forum_topics_only
+
+    assert Ingress.new(Map.put(base, :thread_mode, "telegram_strict")).thread_mode ==
+             :telegram_strict
+
+    assert Ingress.new(Map.put(base, :thread_mode, "forum_topics_only")).thread_mode ==
+             :forum_topics_only
+
+    fun = fn _ -> 0 end
+    assert Ingress.new(Map.put(base, :thread_mode, fun)).thread_mode == fun
+
+    for bad <- [:telegram_stirct, "bogus", 1, fn -> 0 end] do
+      assert_raise ArgumentError, ~r/thread_mode/, fn ->
+        Ingress.new(Map.put(base, :thread_mode, bad))
+      end
+    end
   end
 
   defmodule DropEffects do
