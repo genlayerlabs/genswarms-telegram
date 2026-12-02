@@ -144,6 +144,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
       batch_sources: Map.get(config, :batch_sources, []),
       slot_reply_sources: Map.get(config, :slot_reply_sources, []),
       emit_sources: normalize_sources(Map.get(config, :emit_sources)),
+      slot_reply_validators: Map.get(config, :slot_reply_validators, %{}),
       agent_surface: normalize_agent_surface(Map.get(config, :agent_surface, :standard)),
       named_surface: normalize_agent_surface(Map.get(config, :named_surface, [])),
       action_grants: normalize_action_grants(Map.get(config, :action_grants, %{})),
@@ -466,7 +467,8 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp authorize_plumbing_action(from, :slot_reply, _msg, state) do
-    if from in state.slot_reply_sources,
+    # Agent slots answer through `reply`; slot_reply is for trusted helpers only.
+    if from in state.slot_reply_sources and not agent_like?(to_string(from), state),
       do: {:ok, %{class: :plumbing}},
       else: {:error, :unauthorized_slot_reply}
   end
@@ -2721,8 +2723,20 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp send_slot_reply(from, cid, content, state) do
+    validator = Map.get(state.slot_reply_validators, from)
+
     cond do
-      not trusted_slot_reply_content?(from, content) ->
+      validator && not source_approves?(validator, content) ->
+        _ =
+          maybe_effect(state, :action_refused, [
+            from,
+            %{action: "slot_reply", reason: :slot_reply_rejected}
+          ])
+
+        state = record_send(state, cid, %{from: from}, {:error, :slot_reply_rejected})
+        {:error, :invalid_slot_reply, state}
+
+      is_nil(validator) and not trusted_slot_reply_content?(from, content) ->
         {:error, :invalid_slot_reply, state}
 
       Map.get(state.owed, cid, 0) == 0 and answered_recently?(cid, state) ->
@@ -3854,6 +3868,19 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   def validate_reply_tag(_cid, _id, _state), do: nil
+
+  # A configured validator replaces the default checks below, but content must
+  # still be non-empty text: it is delivered with send_text.
+  defp source_approves?(validator, content) do
+    is_binary(content) and String.trim(content) != "" and
+      run_slot_reply_validator(validator, content) in [true, :ok]
+  rescue
+    _ -> false
+  end
+
+  defp run_slot_reply_validator({m, f, a}, content), do: apply(m, f, [content | a])
+  defp run_slot_reply_validator(fun, content) when is_function(fun, 1), do: fun.(content)
+  defp run_slot_reply_validator(_validator, _content), do: false
 
   defp trusted_slot_reply_content?(_from, content) do
     is_binary(content) and String.trim(content) != "" and byte_size(content) <= 500 and

@@ -410,6 +410,35 @@ Refused attempts make no Bot API call; they return an error and fire the
 Sender.new(%{token: token, emit_sources: [:reminders, "status_watcher"]})
 ```
 
+### Trusted `slot_reply` content
+
+`slot_reply` lets a trusted helper object answer for an agent slot without
+knowing the Telegram target. The payload names only the slot; the sender
+resolves the conversation from its own slot binding, which only the binding
+authority (ingress) can set. A helper therefore cannot aim a reply at an
+arbitrary chat, and a stale or forged `conversation_id` in content has nothing
+to override. Agent slots themselves cannot use `slot_reply` (they answer with
+`reply`), even if listed in `slot_reply_sources`.
+
+By default content must be non-empty, at most 500 bytes, and must not contain
+`tg:`. Give a source a stricter (or different) contract with
+`slot_reply_validators`, keyed by source, as a 1-arity fun or an MFA (content
+is passed first):
+
+```elixir
+slot_reply_sources: [:validator_object, :discovery_object],
+slot_reply_validators: %{
+  validator_object: &MyHost.short_notice?/1,
+  discovery_object: {MyHost.Guard, :valid?, []}
+}
+```
+
+A configured validator replaces the default checks (content must still be
+non-empty text) and approves by returning `true` or `:ok`. Anything else, or a
+raise, rejects: nothing is sent, the caller gets `:invalid_slot_reply`, the
+host's `action_refused` effect fires with `reason: :slot_reply_rejected`, and
+the rejection is recorded in the delivery audit and dashboard status.
+
 Structured card usage is documented in [`docs/telegram-cards.md`](docs/telegram-cards.md).
 Example sender payloads are available in [`examples/card_actions.exs`](examples/card_actions.exs).
 

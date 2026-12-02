@@ -22,6 +22,9 @@
 - Sender: add the opt-in `emit_sources` allowlist for deterministic objects
   that send proactive updates to an explicit `conversation_id`. Entries are
   normalized to strings and agent slot names never match.
+- Sender: opt-in per-source `slot_reply_validators` (fun or MFA); rejections
+  send nothing and show in audit/status. Agent slots can no longer
+  `slot_reply` even when listed in `slot_reply_sources`.
 - Sender: add the host-only `handle_agent_reply/4` callback for immutable turn
   context, keeping delayed replies in their original conversation and parent
   after slot reuse without granting the rebound slot edit authority. The reply
