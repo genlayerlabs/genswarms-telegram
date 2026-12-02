@@ -99,6 +99,10 @@ defmodule Genswarms.Telegram.CallbackNamespaceTest do
     press(ingress(fake, %{callback_namespace: @ns}), "approve:42")
     assert_receive {:routed, "approve:42"}
 
+    # bare prefix (no colon) is not under `<prefix>:` — legacy data, unchanged
+    press(ingress(fake, %{callback_namespace: @ns}), "gsns")
+    assert_receive {:routed, "gsns"}
+
     # guard off (default): namespaced-looking data passes through untouched
     press(ingress(fake, %{}), "gsns:ws-b:approve:42")
     assert_receive {:routed, "gsns:ws-b:approve:42"}
