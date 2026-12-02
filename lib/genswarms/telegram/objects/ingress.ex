@@ -468,8 +468,15 @@ defmodule Genswarms.Telegram.Objects.Ingress do
   defp handle_text_event(event, state) do
     if addressed?(event, state) do
       case spam_check(event, state) do
-        {:pass, state} -> deliver_to_session(event, state)
-        {:skip, reason, state} -> skip_event(event, reason, state)
+        {:pass, checked} ->
+          # a failed delivery is retried next poll: don't count it twice
+          case deliver_to_session(event, checked) do
+            {:error, reason, st} -> {:error, reason, %{st | spam_buckets: state.spam_buckets}}
+            result -> result
+          end
+
+        {:skip, reason, state} ->
+          skip_event(event, reason, state)
       end
     else
       skip_event(event, "not_addressed", state)
@@ -479,17 +486,27 @@ defmodule Genswarms.Telegram.Objects.Ingress do
   defp spam_guard_config(guard) when guard in [nil, false], do: nil
   defp spam_guard_config(true), do: SpamGuard.config(%{})
   defp spam_guard_config(fun) when is_function(fun, 1), do: fun
-  defp spam_guard_config(opts) when is_map(opts), do: SpamGuard.config(opts)
+  defp spam_guard_config(opts) when is_map(opts), do: validate_spam_guard!(opts)
 
   defp spam_guard_config(opts) when is_list(opts) do
-    if Keyword.keyword?(opts), do: SpamGuard.config(opts), else: invalid_spam_guard!(opts)
+    if Keyword.keyword?(opts), do: validate_spam_guard!(opts), else: invalid_spam_guard!(opts)
   end
 
   defp spam_guard_config(other), do: invalid_spam_guard!(other)
 
+  defp validate_spam_guard!(opts) do
+    cfg = SpamGuard.config(opts)
+    limits = [cfg.window, cfg.max_per_min, cfg.max_repeat, cfg.max_chars]
+
+    if is_boolean(cfg.enabled) and Enum.all?(limits, &(is_integer(&1) and &1 >= 0)),
+      do: cfg,
+      else: invalid_spam_guard!(opts)
+  end
+
   defp invalid_spam_guard!(value) do
     raise ArgumentError,
-          "spam_guard must be nil, a boolean, a map, a keyword list or a 1-arity fun, got: " <>
+          "spam_guard must be nil, a boolean, a 1-arity fun, or a map/keyword list with " <>
+            "non-negative integer limits and boolean enabled, got: " <>
             inspect(value)
   end
 
@@ -500,8 +517,15 @@ defmodule Genswarms.Telegram.Objects.Ingress do
 
       fun when is_function(fun, 1) ->
         case safe_host_guard(fun, event) do
-          {:skip, reason} -> {:skip, reason, state}
-          _ -> {:pass, state}
+          {:skip, reason} when is_binary(reason) or is_atom(reason) ->
+            {:skip, reason, state}
+
+          :pass ->
+            {:pass, state}
+
+          other ->
+            Logger.error("spam_guard callback returned #{inspect(other)}, passing")
+            {:pass, state}
         end
 
       cfg ->

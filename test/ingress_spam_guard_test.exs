@@ -16,7 +16,17 @@ defmodule Genswarms.Telegram.IngressSpamGuardTest do
     @impl true
     def bind_session(_s, _c, _sinks, _o), do: :ok
     @impl true
-    def deliver_to_session(_s, text, opts), do: send(opts.parent, {:delivered, text}) && :ok
+    def deliver_to_session(_s, text, opts) do
+      fails = Map.get(opts, :fails)
+
+      if fails && :counters.get(fails, 1) > 0 do
+        :counters.sub(fails, 1, 1)
+        {:error, :inbox_full}
+      else
+        send(opts.parent, {:delivered, text}) && :ok
+      end
+    end
+
     @impl true
     def teardown_session(_s, _r, _o), do: :ok
   end
@@ -54,7 +64,7 @@ defmodule Genswarms.Telegram.IngressSpamGuardTest do
   end
 
   defp send_text(state, text, opts \\ []) do
-    id = System.unique_integer([:positive])
+    id = Keyword.get_lazy(opts, :id, fn -> System.unique_integer([:positive]) end)
     chat_type = Keyword.get(opts, :chat_type, "private")
     chat_id = if chat_type == "private", do: 42, else: -100
 
@@ -183,11 +193,46 @@ defmodule Genswarms.Telegram.IngressSpamGuardTest do
   end
 
   test "invalid spam_guard values raise at boot", %{fake: fake} do
-    for bad <- [fn _a, _b -> :pass end, "on", 5, [1, 2], :yes] do
+    for bad <- [
+          fn _a, _b -> :pass end,
+          "on",
+          5,
+          [1, 2],
+          :yes,
+          %{max_per_min: "6"},
+          %{window: "60"},
+          %{enabled: "false"},
+          %{max_repeat: -1},
+          %{max_chars: 1.5},
+          [window: nil]
+        ] do
       assert_raise ArgumentError, fn -> ingress(fake, %{spam_guard: bad}) end
     end
 
     assert ingress(fake, %{spam_guard: [max_chars: 5]}).spam_guard.max_chars == 5
+  end
+
+  test "an unstringifiable host skip reason fails open", %{fake: fake} do
+    {reply, _} = send_text(ingress(fake, %{spam_guard: fn _ -> {:skip, %{}} end}), "hello")
+    refute reply["skipped"]
+    assert delivered?("hello")
+  end
+
+  test "failed deliveries do not count toward the repeat limit", %{fake: fake} do
+    fails = :counters.new(1, [])
+    :counters.put(fails, 1, 3)
+    state = ingress(fake, %{spam_guard: true, session_opts: %{parent: self(), fails: fails}})
+
+    state =
+      Enum.reduce(1..3, state, fn _, st ->
+        {reply, st} = send_text(st, "retry me", id: 777)
+        assert reply["ok"] == false
+        st
+      end)
+
+    {reply, _} = send_text(state, "retry me", id: 777)
+    refute reply["skipped"]
+    assert delivered?("retry me")
   end
 
   test "buckets store hashes and stay bounded" do
