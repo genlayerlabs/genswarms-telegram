@@ -614,7 +614,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
              session,
              event.conversation_id,
              state.binding_sinks,
-             session_opts
+             Map.put(session_opts, :reply_to_message_id, inbound_message_id(event))
            ),
          context <- maybe_before_turn(state, event.conversation_id, event.text),
          :ok <-
@@ -652,6 +652,11 @@ defmodule Genswarms.Telegram.Objects.Ingress do
       {:error, reason} -> {:error, reason, state}
     end
   end
+
+  # The user's message the turn's reply threads to; callbacks point at the
+  # bot's own message and wakes have none.
+  defp inbound_message_id(%{type: :callback}), do: nil
+  defp inbound_message_id(event), do: Map.get(event, :message_id)
 
   # Only a freshly-spawned session (a brand-new conversation) counts against the
   # per-poll cap; reusing a warm pool slot is cheap and shouldn't be throttled.

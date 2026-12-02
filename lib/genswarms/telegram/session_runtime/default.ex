@@ -10,6 +10,10 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
   The conversation ID is injected into the agent env as `:conversation_env`
   (default `GENSWARMS_TELEGRAM_CONVERSATION_ID`). Set
   `inject_conversation_env: false` to omit it; binding still uses the host ID.
+
+  Binding sends the sender a `turn` per inbound message (one reply, threaded
+  to the inbound `reply_to_message_id` ingress passes in opts). Set
+  `binding_protocol: :bind_session` for slots that must reply more than once.
   """
 
   @behaviour Genswarms.Telegram.SessionRuntime
@@ -211,12 +215,7 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
           apply(object_server, :deliver_message, [swarm_name, sink, binding_source, unbind])
         end
 
-        bind =
-          Jason.encode!(%{
-            action: "bind_session",
-            slot: to_string(session.slot),
-            conversation_id: conversation_id
-          })
+        bind = Jason.encode!(binding_message(session, conversation_id, opts))
 
         apply(object_server, :deliver_message, [swarm_name, sink, binding_source, bind])
 
@@ -228,6 +227,23 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
     else
       false -> {:error, :genswarms_not_loaded}
       nil -> {:error, :no_binding_adapter}
+    end
+  end
+
+  # `turn` (default) binds the slot and arms exactly one threaded reply;
+  # `binding_protocol: :bind_session` keeps multi-reply slots.
+  defp binding_message(session, conversation_id, opts) do
+    msg = %{slot: to_string(session.slot), conversation_id: conversation_id}
+
+    case {Map.get(opts, :binding_protocol, :turn), Map.get(opts, :reply_to_message_id)} do
+      {:bind_session, _} ->
+        Map.put(msg, :action, "bind_session")
+
+      {_, id} when is_integer(id) and id > 0 ->
+        Map.merge(msg, %{action: "turn", reply_to_message_id: id})
+
+      _ ->
+        Map.put(msg, :action, "turn")
     end
   end
 
