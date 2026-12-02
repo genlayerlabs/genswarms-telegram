@@ -186,6 +186,29 @@ By default, `Ingress` uses `memory_policy: :none`, so no durable `MEMORY.md`
 files are created unless the host opts in. `memory_policy: :dm_only` persists
 only private chats; `memory_policy: :all` also persists group and topic context.
 
+## Callback Namespaces
+
+Inline-keyboard callbacks outlive the process that sent them. When several
+workspaces or deployments share one bot (or one dev router), a button pressed
+on an old message can reach a process that never created it. Enable the guard
+in each deployment with its own key:
+
+```elixir
+callback_namespace: %{prefix: "ns", key: "workspace-a"}
+```
+
+Build button data with `Genswarms.Telegram.CallbackNamespace.wrap(payload, ns)`,
+which produces `<prefix>:<key>:<payload>`. Ingress then acks every callback and:
+
+- `<prefix>:<own key>:<payload>` — routed to the command router as `<payload>`;
+- `<prefix>:<other key>:...` — skipped as `foreign_callback_namespace`;
+- anything else under `<prefix>:` (missing or empty key) — skipped as
+  `malformed_callback_namespace`;
+- data without the prefix — routed unchanged, as before.
+
+Default `nil` keeps every callback unchanged. Prefix and key must be non-empty
+and colon-free. Mind Telegram's 64-byte `callback_data` limit when choosing them.
+
 ## Object Protocol
 
 Ingress:

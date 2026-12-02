@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Ingress: optional `callback_namespace` guard; foreign or malformed
+  `<prefix>:<key>:<payload>` callbacks are acked and skipped.
 - Sender: add the host-only `handle_agent_reply/4` callback for immutable turn
   context, keeping delayed replies in their original conversation and parent
   after slot reuse without granting the rebound slot edit authority. The reply
