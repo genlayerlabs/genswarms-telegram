@@ -61,6 +61,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
       poll_failures: 0,
       last_poll_ok_ms: nil,
       conflict_count: 0,
+      last_error: nil,
       poll_health_sink: Map.get(config, :poll_health_sink),
       allowed_updates:
         Map.get(config, :allowed_updates, [
@@ -139,7 +140,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
               "#{inspect(kind)} #{inspect(reason)}"
           )
 
-          {%{state | poll_failures: failures}, []}
+          {%{state | poll_failures: failures} |> Map.put(:last_error, inspect({kind, reason})),
+           []}
       end
 
     notify_health_sink(state)
@@ -158,7 +160,10 @@ defmodule Genswarms.Telegram.Objects.Ingress do
       "telegram ingress poll task died before result (#{failures} in a row): #{inspect(reason)}"
     )
 
-    state = %{state | poll_ref: nil, poll_pid: nil, poll_failures: failures}
+    state =
+      %{state | poll_ref: nil, poll_pid: nil, poll_failures: failures}
+      |> Map.put(:last_error, inspect(reason))
+
     schedule_poll(state)
     {:noreply, state}
   end
@@ -186,6 +191,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
      %{
        ok: true,
        bot_ref: state.bot_ref,
+       poll_enabled: state.poll_enabled,
+       last_error: Map.get(state, :last_error),
        routed: length(state.routed),
        last_poll_ok_ms: state.last_poll_ok_ms,
        conflict_count: state.conflict_count,
@@ -567,8 +574,10 @@ defmodule Genswarms.Telegram.Objects.Ingress do
     state =
       if status == :ok do
         %{state | poll_failures: 0, last_poll_ok_ms: System.system_time(:millisecond)}
+        |> Map.put(:last_error, nil)
       else
         %{state | poll_failures: state.poll_failures + 1}
+        |> Map.put(:last_error, inspect(status))
       end
 
     {state, messages}
@@ -583,7 +592,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
         do: state.conflict_count + 1,
         else: state.conflict_count
 
-    {%{state | poll_failures: failures, conflict_count: conflict_count}, []}
+    {%{state | poll_failures: failures, conflict_count: conflict_count}
+     |> Map.put(:last_error, inspect(reason)), []}
   end
 
   defp process_polled_updates(updates, state) do
