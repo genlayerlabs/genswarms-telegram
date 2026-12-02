@@ -493,4 +493,51 @@ defmodule Genswarms.Telegram.SenderTurnClampTest do
       assert final.owed == %{}
     end
   end
+
+  defp typing(state, cid, id) do
+    control(state, %{"action" => "typing", "conversation_id" => cid, "message_id" => id})
+  end
+
+  # feed a chat's typing ticks until the indicator stops
+  defp run_typing_out(state, cid) do
+    case Map.get(state.typing, cid) do
+      nil ->
+        state
+
+      _ ->
+        {:noreply, state} = Sender.handle_info({:typing, cid}, state)
+        run_typing_out(state, cid)
+    end
+  end
+
+  test "bug 1: nine typing-then-turn messages count each message once", %{state: s} do
+    s = Enum.reduce(1..9, s, &typing(&2, @cid, &1))
+    s = Enum.reduce(1..9, s, &turn(&2, %{"reply_to_message_id" => &1}))
+    assert s.owed[@cid] == 9
+
+    s = Enum.reduce(1..9, s, &reply(&2, "answer #{&1}"))
+    refute Map.has_key?(s.owed, @cid)
+    refute Map.has_key?(s.typing, @cid)
+  end
+
+  test "bug 1: nine turn-then-typing messages count each message once", %{state: s} do
+    s = Enum.reduce(1..9, s, &turn(&2, %{"reply_to_message_id" => &1}))
+    s = Enum.reduce(1..9, s, &typing(&2, @cid, &1))
+    assert s.owed[@cid] == 9
+  end
+
+  test "bug 2: completed chats leave no credit bookkeeping behind", %{state: s} do
+    s =
+      Enum.reduce(1..128, s, fn i, s ->
+        cid = "tg:#{1000 + i}:0"
+
+        s
+        |> typing(cid, 1)
+        |> turn(%{"conversation_id" => cid, "reply_to_message_id" => 1})
+        |> reply("answer")
+        |> run_typing_out(cid)
+      end)
+
+    for key <- [:typed, :credited], do: assert(Map.get(s, key, %{}) == %{})
+  end
 end
