@@ -61,6 +61,12 @@
         "default": true,
         "description": "With poll_enabled, take a host-local lock per bot token before polling; a second poller fails to start. false for custom poller setups."
       },
+      "thread_mode": {
+        "type": "string",
+        "enum": ["forum_topics_only", "telegram_strict"],
+        "default": "forum_topics_only",
+        "description": "How message_thread_id maps to the conversation thread (messages and callbacks alike). forum_topics_only: only forum-topic messages keep their thread, ordinary group replies stay in thread 0. telegram_strict: use message_thread_id whenever present. A host fun message -> thread id can only be passed in Elixir config, not JSON."
+      },
       "poll_interval_ms": { "type": "integer", "default": 1500, "x-mutable": true },
       "poll_timeout_s": { "type": "integer", "default": 25, "x-mutable": true },
       "allowed_updates": { "type": "array", "x-mutable": true, "description": "Telegram update types requested from getUpdates." },

@@ -165,7 +165,8 @@ defmodule Genswarms.Telegram.Parser do
 
       {:ok, id} when is_binary(id) ->
         case Integer.parse(id) do
-          {n, ""} when n >= 0 -> id
+          # "007"/"+7" must key the same conversation as Telegram's 7
+          {n, ""} when n >= 0 -> Integer.to_string(n)
           _ -> host_thread_fallback(message, result)
         end
 
