@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sender: add the `turn` control message — binds a slot and arms exactly one
+  agent reply until the next `turn`; `bind_session` is unchanged.
 - Sender: add the host-only `handle_agent_reply/4` callback for immutable turn
   context, keeping delayed replies in their original conversation and parent
   after slot reuse without granting the rebound slot edit authority. The reply
