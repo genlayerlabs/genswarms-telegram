@@ -376,6 +376,20 @@ defmodule Genswarms.Telegram.Objects.Sender do
     end
   end
 
+  # Only the latest stamp's timer forgets it; a held tail still needs the window.
+  def handle_info({:forget_reply, cid, t}, state) do
+    if Map.get(state.last_reply_ms, cid) == t and not Map.has_key?(state.held, cid) do
+      {:noreply,
+       %{
+         state
+         | last_reply_ms: Map.delete(state.last_reply_ms, cid),
+           last_reply_sig: Map.delete(state.last_reply_sig, cid)
+       }}
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_info({:flush_held, cid}, state), do: {:noreply, flush_held(cid, state)}
 
   def handle_info(_msg, state), do: {:noreply, state}
@@ -4161,8 +4175,13 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
   defp prepare_delivery(_from, _cid, _origin, state), do: {:cont, state}
 
-  defp stamp_reply(state, cid, :reply),
-    do: %{state | last_reply_ms: Map.put(state.last_reply_ms, cid, monotonic_ms())}
+  # The window stamp outlives typing for chats that never typed (or stopped),
+  # so each stamp schedules its own cleanup once the spam window has passed.
+  defp stamp_reply(state, cid, :reply) do
+    t = monotonic_ms()
+    Process.send_after(self(), {:forget_reply, cid, t}, @spam_window_ms + 250)
+    %{state | last_reply_ms: Map.put(state.last_reply_ms, cid, t)}
+  end
 
   defp stamp_reply(state, _cid, _origin), do: state
 
