@@ -45,7 +45,7 @@ defmodule Genswarms.Telegram.CallbackNamespace do
     case String.split(data, ":", parts: 3) do
       [^prefix, ^key, payload] -> {:ok, payload}
       [^prefix, other, _payload] when other != "" -> :foreign
-      [^prefix | _] -> :malformed
+      [^prefix, _ | _] -> :malformed
       _ -> {:ok, data}
     end
   end
