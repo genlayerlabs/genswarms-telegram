@@ -8,9 +8,11 @@
   card to a valid `conversation_id`); bypasses reply turn and spam window.
 - Sender: add the `turn` control message — binds a slot and arms exactly one
   agent reply until the next `turn`; `bind_session` is unchanged.
-- Session runtime: the default runtime binds with `turn` (one reply per
-  routed message, threaded to it). `session_opts.binding_protocol:
-  :bind_session` restores multi-reply slots.
+- **Behaviour change** — Session runtime: the default runtime binds with
+  `turn` (one reply per routed message, threaded to it). Extra `reply` parts
+  within one turn are now DROPPED (audit `:turn_spent`, `reply_suppressed`
+  effect), not held and coalesced as before. Hosts whose agents send
+  multi-part answers should set `session_opts.binding_protocol: :bind_session`.
 - Parser/Ingress: `thread_mode` option (`parse_update/2`, ingress config,
   webhook opts). Default `:forum_topics_only` keeps ordinary group replies in
   thread `0` (only `is_topic_message` keeps its thread); `:telegram_strict`
