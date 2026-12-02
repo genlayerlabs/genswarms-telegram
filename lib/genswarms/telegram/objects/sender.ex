@@ -146,7 +146,8 @@ defmodule Genswarms.Telegram.Objects.Sender do
       batch_sources: Map.get(config, :batch_sources, []),
       slot_reply_sources: Map.get(config, :slot_reply_sources, []),
       emit_sources: normalize_sources(Map.get(config, :emit_sources)),
-      slot_reply_validators: Map.get(config, :slot_reply_validators, %{}),
+      slot_reply_validators:
+        normalize_slot_reply_validators(Map.get(config, :slot_reply_validators)),
       agent_surface: normalize_agent_surface(Map.get(config, :agent_surface, :standard)),
       named_surface: normalize_agent_surface(Map.get(config, :named_surface, [])),
       action_grants: normalize_action_grants(Map.get(config, :action_grants, %{})),
@@ -2831,7 +2832,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp send_slot_reply(from, cid, content, state) do
-    validator = Map.get(state.slot_reply_validators, from)
+    validator = Map.get(state.slot_reply_validators, to_string(from))
 
     cond do
       validator && not source_approves?(validator, content) ->
@@ -4003,11 +4004,36 @@ defmodule Genswarms.Telegram.Objects.Sender do
       run_slot_reply_validator(validator, content) in [true, :ok]
   rescue
     _ -> false
+  catch
+    _kind, _reason -> false
   end
 
   defp run_slot_reply_validator({m, f, a}, content), do: apply(m, f, [content | a])
-  defp run_slot_reply_validator(fun, content) when is_function(fun, 1), do: fun.(content)
-  defp run_slot_reply_validator(_validator, _content), do: false
+  defp run_slot_reply_validator(fun, content), do: fun.(content)
+
+  # Keys are stringified like emit_sources so `:helper` and `"helper"` match.
+  defp normalize_slot_reply_validators(nil), do: %{}
+
+  defp normalize_slot_reply_validators(validators)
+       when is_map(validators) or is_list(validators) do
+    Map.new(validators, fn
+      {source, fun} when is_function(fun, 1) ->
+        {to_string(source), fun}
+
+      {source, {m, f, a}} when is_atom(m) and is_atom(f) and is_list(a) ->
+        {to_string(source), {m, f, a}}
+
+      other ->
+        raise ArgumentError, "invalid slot_reply_validators entry: #{inspect(other)}"
+    end)
+  end
+
+  defp normalize_slot_reply_validators(other),
+    do:
+      raise(
+        ArgumentError,
+        "slot_reply_validators must be a map or keyword list, got: #{inspect(other)}"
+      )
 
   defp trusted_slot_reply_content?(_from, content) do
     is_binary(content) and String.trim(content) != "" and byte_size(content) <= 500 and
