@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Parser/Ingress: `thread_mode` option (`parse_update/2`, ingress config,
+  webhook opts). Default `:forum_topics_only` keeps ordinary group replies in
+  thread `0` (only `is_topic_message` keeps its thread); `:telegram_strict`
+  uses `message_thread_id` whenever present; a 1-arity function lets the host
+  normalize. Messages and callback queries share the rule.
 - Sender: add the host-only `handle_agent_reply/4` callback for immutable turn
   context, keeping delayed replies in their original conversation and parent
   after slot reuse without granting the rebound slot edit authority. The reply
