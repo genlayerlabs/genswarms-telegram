@@ -154,4 +154,27 @@ defmodule Genswarms.Telegram.SenderEmitActionTest do
 
     assert texts == ["emit 1", "answer", "emit 2"]
   end
+
+  test "emit neither consumes nor is blocked by the turn clamp" do
+    {fake, s} = state(emit_sources: [:reminders])
+
+    {:noreply, s} =
+      Sender.handle_message(
+        :telegram_ingress,
+        %{"action" => "turn", "slot" => @slot, "conversation_id" => @cid},
+        s
+      )
+
+    {:noreply, s} = emit(:reminders, s, %{"text" => "emit 1"})
+    {:noreply, s} = Sender.handle_message(@slot, %{"action" => "reply", "text" => "answer"}, s)
+    {:noreply, s} = Sender.handle_message(@slot, %{"action" => "reply", "text" => "extra"}, s)
+    {:noreply, _} = emit(:reminders, s, %{"text" => "emit 2"})
+
+    texts =
+      Fake.calls(fake)
+      |> Enum.filter(&(&1.method == :send_message))
+      |> Enum.map(& &1.payload.text)
+
+    assert texts == ["emit 1", "answer", "emit 2"]
+  end
 end

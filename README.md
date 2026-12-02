@@ -407,6 +407,7 @@ Sender:
 - `{"action":"send_rich_raw","conversation_id":"tg:123:0","rich_message":{"html":"<h3>...</h3>"}}`
 - `{"action":"bind_session","slot":"telegram_agent_0","conversation_id":"tg:123:0"}`
 - `{"action":"unbind_session","slot":"telegram_agent_0"}`
+- `{"action":"turn","slot":"telegram_agent_0","conversation_id":"tg:123:0","reply_to_message_id":42}`
 - `{"action":"slot_reply","slot":"telegram_agent_0","content":"..."}`
 - `{"action":"audit"}`
 
@@ -481,6 +482,26 @@ typing indicator for a bound slot while they work:
 `"state":"stop"`. The conversation comes from the slot binding; a message that
 names `conversation_id` is refused. Typing refreshes every 4s and ends on stop,
 reply, unbind, or after 15 refreshes.
+
+### One reply per turn: `turn`
+
+`turn` is the safer binding message. The binding authority sends it once per
+inbound user turn; it binds the slot like `bind_session` and arms exactly one
+agent reply:
+
+- The first `reply` from the slot (or host `handle_agent_reply/4` completion)
+  goes to the bound conversation, ignoring any `conversation_id` in the payload,
+  and spends the allowance. Optional `reply_to_message_id` threads that reply
+  when it carries no parent of its own.
+- Further replies from the slot before the next `turn` make no Bot API call:
+  they are recorded in `audit` as `{:error, :turn_spent}` and reported via the
+  `reply_suppressed` effect with `origin: :turn_clamp`.
+- A new `turn` re-arms exactly one reply. `unbind_session` clears the binding
+  and the allowance; unbound agent slots still fail closed.
+
+Compatibility: `bind_session` is unchanged and does not arm a clamp, so slots that
+never received a `turn` keep multi-reply behaviour (subject to the conversation spam
+window). Only `reply` is clamped; `send`, cards, and media are not.
 
 Structured card usage is documented in [`docs/telegram-cards.md`](docs/telegram-cards.md).
 Example sender payloads are available in [`examples/card_actions.exs`](examples/card_actions.exs).
