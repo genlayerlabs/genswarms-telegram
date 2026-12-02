@@ -459,7 +459,19 @@ defmodule Genswarms.Telegram.Objects.Ingress do
   defp spam_guard_config(guard) when guard in [nil, false], do: nil
   defp spam_guard_config(true), do: SpamGuard.config(%{})
   defp spam_guard_config(fun) when is_function(fun, 1), do: fun
-  defp spam_guard_config(opts), do: SpamGuard.config(opts)
+  defp spam_guard_config(opts) when is_map(opts), do: SpamGuard.config(opts)
+
+  defp spam_guard_config(opts) when is_list(opts) do
+    if Keyword.keyword?(opts), do: SpamGuard.config(opts), else: invalid_spam_guard!(opts)
+  end
+
+  defp spam_guard_config(other), do: invalid_spam_guard!(other)
+
+  defp invalid_spam_guard!(value) do
+    raise ArgumentError,
+          "spam_guard must be nil, a boolean, a map, a keyword list or a 1-arity fun, got: " <>
+            inspect(value)
+  end
 
   defp spam_check(event, state) do
     case Map.get(state, :spam_guard) do
@@ -467,7 +479,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
         {:pass, state}
 
       fun when is_function(fun, 1) ->
-        case fun.(event) do
+        case safe_host_guard(fun, event) do
           {:skip, reason} -> {:skip, reason, state}
           _ -> {:pass, state}
         end
@@ -481,6 +493,19 @@ defmodule Genswarms.Telegram.Objects.Ingress do
           {:skip, reason, buckets} -> {:skip, reason, Map.put(state, :spam_buckets, buckets)}
         end
     end
+  end
+
+  # A broken host policy must not drop the user's message: log and pass.
+  defp safe_host_guard(fun, event) do
+    fun.(event)
+  rescue
+    e ->
+      Logger.error("spam_guard callback raised: " <> Exception.message(e))
+      :pass
+  catch
+    kind, reason ->
+      Logger.error("spam_guard callback #{kind}: #{inspect(reason)}")
+      :pass
   end
 
   defp command_event?(event),
