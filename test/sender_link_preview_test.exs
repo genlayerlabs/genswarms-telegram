@@ -49,7 +49,9 @@ defmodule Genswarms.Telegram.SenderLinkPreviewTest do
   end
 
   defp send!(msg) do
-    {:noreply, _state} = Sender.handle_message(:host, Map.put(msg, "action", "send"), booted_state())
+    {:noreply, _state} =
+      Sender.handle_message(:host, Map.put(msg, "action", "send"), booted_state())
+
     assert_receive {:payload, payload}
     payload
   end

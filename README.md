@@ -122,6 +122,15 @@ Normal CI should use `Client.Fake`. Live Telegram smoke tests should be explicit
 release checks with disposable credentials, because `getUpdates` is single-consumer
 per bot token.
 
+With `poll_enabled: true`, `Ingress.init/1` first takes a host-local lock for the
+bot (a Unix-domain socket under the system temp dir, named by a hash of
+`bot_ref`, never the token). A second ingress polling the same bot on the same
+host fails to start with `{:stop, {:poll_locked, bot_ref}}` before calling
+Telegram. The OS frees the lock when its owner exits. `poll_enabled: false`
+(webhook-only, injected updates) takes no lock; set `poll_guard: false` to opt
+out for custom poller setups. Pollers on other hosts still surface only as
+`conflict_count`.
+
 ## Poller health
 
 Ingress state carries two extra fields for whoever operates the poll loop:

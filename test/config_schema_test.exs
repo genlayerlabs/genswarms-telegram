@@ -10,7 +10,7 @@ defmodule Genswarms.Telegram.ConfigSchemaTest do
                    client_opts store context_store identity_sink
                    command_router session_runtime session_opts sender
                    binding_authority binding_sinks wake_sources inject_sources
-                   memory_policy poll_enabled
+                   memory_policy poll_enabled poll_guard
                    poll_interval_ms poll_timeout_s allowed_updates
                    poll_health_sink)
 

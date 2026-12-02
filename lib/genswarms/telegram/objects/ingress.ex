@@ -8,8 +8,23 @@ defmodule Genswarms.Telegram.Objects.Ingress do
 
   def init(config \\ %{}) do
     state = new(config)
-    if state.poll_enabled, do: Process.send_after(self(), :poll, 0)
-    {:ok, state}
+
+    # Direct getUpdates polling is single-consumer per bot: fail closed before
+    # the first poll when another local poller holds the lock.
+    if state.poll_enabled and Map.get(config, :poll_guard, true) do
+      case Genswarms.Telegram.PollGuard.acquire(state.bot_ref) do
+        {:ok, lock} ->
+          Process.send_after(self(), :poll, 0)
+          {:ok, %{state | poll_lock: lock}}
+
+        {:error, reason} ->
+          Logger.error("telegram ingress: not polling, #{inspect(reason)}")
+          {:stop, reason}
+      end
+    else
+      if state.poll_enabled, do: Process.send_after(self(), :poll, 0)
+      {:ok, state}
+    end
   end
 
   def new(config \\ %{}) do
@@ -58,6 +73,7 @@ defmodule Genswarms.Telegram.Objects.Ingress do
       thread_mode: Map.get(config, :thread_mode, :forum_topics_only),
       poll_ref: nil,
       poll_pid: nil,
+      poll_lock: nil,
       poll_failures: 0,
       last_poll_ok_ms: nil,
       conflict_count: 0,
@@ -569,7 +585,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
     # queue is not stuck — but `poll_failures` is the health signal the host
     # reads through `notify_health_sink/1`, and silently absorbing crashes here
     # would zero the one counter that makes this class of fault visible.
-    status = if Map.get(state, :crashed_updates, 0) > 0, do: {:error, :update_crashed}, else: status
+    status =
+      if Map.get(state, :crashed_updates, 0) > 0, do: {:error, :update_crashed}, else: status
 
     state =
       if status == :ok do

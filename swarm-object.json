@@ -55,6 +55,11 @@
         "x-mutable": true,
         "description": "getUpdates long-polling on/off (single consumer per token)."
       },
+      "poll_guard": {
+        "type": "boolean",
+        "default": true,
+        "description": "With poll_enabled, take a host-local lock per bot before polling; a second poller fails to start. false for custom poller setups."
+      },
       "poll_interval_ms": { "type": "integer", "default": 1500, "x-mutable": true },
       "poll_timeout_s": { "type": "integer", "default": 25, "x-mutable": true },
       "allowed_updates": { "type": "array", "x-mutable": true, "description": "Telegram update types requested from getUpdates." },
