@@ -6,9 +6,18 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
   provide a `:deliver` function for tests, or provide `:swarm_name` plus an
   `:agent_template` to spawn and deliver through GenSwarms when those modules are
   available.
+
+  The conversation ID is injected into the agent env as `:conversation_env`
+  (default `GENSWARMS_TELEGRAM_CONVERSATION_ID`). Set
+  `inject_conversation_env: false` to omit it; binding still uses the host ID.
+
+  Binding sends the sender a `turn` per inbound message (one reply, threaded
+  to the inbound `reply_to_message_id` ingress passes in opts). Set
+  `binding_protocol: :bind_session` for slots that must reply more than once.
   """
 
   @behaviour Genswarms.Telegram.SessionRuntime
+  require Logger
   @pool_table :genswarms_telegram_session_runtime_default_pools
 
   @impl true
@@ -22,12 +31,18 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
     if Map.get(opts, :wipe_workspace_on_ensure, false), do: File.rm_rf(workspace)
     File.mkdir_p!(workspace)
 
+    extra_env = Map.get(opts, :extra_env, %{})
+
     env =
-      opts
-      |> Map.get(:extra_env, %{})
-      |> Map.merge(%{
-        Map.get(opts, :conversation_env, "GENSWARMS_TELEGRAM_CONVERSATION_ID") => conversation_id
-      })
+      if Map.get(opts, :inject_conversation_env, true) == false do
+        extra_env
+      else
+        Map.put(
+          extra_env,
+          Map.get(opts, :conversation_env, "GENSWARMS_TELEGRAM_CONVERSATION_ID"),
+          conversation_id
+        )
+      end
 
     session = %{
       slot: slot,
@@ -38,6 +53,8 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
       evicted: evicted,
       fresh?: fresh?
     }
+
+    if fresh?, do: emit(opts, :cold_spawn_started, session, %{})
 
     with :ok <- maybe_spawn_agent(session, opts) do
       {:ok, session}
@@ -63,10 +80,26 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
 
   @impl true
   def deliver_to_session(session, text, opts) do
-    case Map.get(opts, :deliver) do
-      fun when is_function(fun, 2) -> fun.(session, text)
-      nil -> deliver_with_genswarms(session, text, opts)
+    result =
+      try do
+        case Map.get(opts, :deliver) do
+          fun when is_function(fun, 2) -> fun.(session, text)
+          nil -> deliver_with_genswarms(session, text, opts)
+        end
+      catch
+        :exit, reason ->
+          emit(opts, :delivery_failed, session, %{reason: {:exit, classify(reason)}})
+          exit(reason)
+      end
+
+    case result do
+      {:error, :inbox_full} -> emit(opts, :session_busy, session, %{reason: :inbox_full})
+      {:error, :agent_initializing = r} -> emit(opts, :delivery_delayed, session, %{reason: r})
+      {:error, reason} -> emit(opts, :delivery_failed, session, %{reason: classify(reason)})
+      _ -> :ok
     end
+
+    result
   end
 
   @impl true
@@ -80,6 +113,33 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
     Map.get(opts, :workspace_root) ||
       Path.join(System.get_env("TMPDIR") || "/tmp", "genswarms-telegram")
   end
+
+  # Opt-in `session_opts.runtime_events` hook: `fn event, session, context`.
+  # Only runtime state is passed (never message text); a failing hook is
+  # swallowed so it can never break ingress.
+  defp emit(opts, event, session, context) do
+    case Map.get(opts, :runtime_events) do
+      fun when is_function(fun, 3) ->
+        try do
+          fun.(event, session, context)
+        rescue
+          error -> Logger.warning("runtime_events hook raised: " <> Exception.message(error))
+        catch
+          kind, reason -> Logger.warning("runtime_events hook #{kind}: #{inspect(reason)}")
+        end
+
+        :ok
+
+      _ ->
+        :ok
+    end
+  end
+
+  # Hook contexts get a short atom only: raw failure terms can carry the
+  # message text (a GenServer.call exit embeds the call's arguments).
+  defp classify(reason) when is_atom(reason), do: reason
+  defp classify({tag, _}) when is_atom(tag), do: tag
+  defp classify(_reason), do: :error
 
   defp maybe_spawn_agent(_session, %{agent_template: nil}), do: :ok
   defp maybe_spawn_agent(_session, opts) when not is_map_key(opts, :agent_template), do: :ok
@@ -161,12 +221,7 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
           apply(object_server, :deliver_message, [swarm_name, sink, binding_source, unbind])
         end
 
-        bind =
-          Jason.encode!(%{
-            action: "bind_session",
-            slot: to_string(session.slot),
-            conversation_id: conversation_id
-          })
+        bind = Jason.encode!(binding_message(session, conversation_id, opts))
 
         apply(object_server, :deliver_message, [swarm_name, sink, binding_source, bind])
 
@@ -178,6 +233,23 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
     else
       false -> {:error, :genswarms_not_loaded}
       nil -> {:error, :no_binding_adapter}
+    end
+  end
+
+  # `turn` (default) binds the slot and arms exactly one threaded reply;
+  # `binding_protocol: :bind_session` keeps multi-reply slots.
+  defp binding_message(session, conversation_id, opts) do
+    msg = %{slot: to_string(session.slot), conversation_id: conversation_id}
+
+    case {Map.get(opts, :binding_protocol, :turn), Map.get(opts, :reply_to_message_id)} do
+      {:bind_session, _} ->
+        Map.put(msg, :action, "bind_session")
+
+      {_, id} when is_integer(id) and id > 0 ->
+        Map.merge(msg, %{action: "turn", reply_to_message_id: id})
+
+      _ ->
+        Map.put(msg, :action, "turn")
     end
   end
 

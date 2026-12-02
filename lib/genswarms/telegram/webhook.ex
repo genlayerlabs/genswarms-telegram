@@ -11,7 +11,7 @@ defmodule Genswarms.Telegram.Webhook do
 
   def parse(body, headers, opts \\ []) when is_binary(body) do
     with {:ok, update} <- decode_update(body, headers, opts) do
-      Parser.parse_update(update)
+      Parser.parse_update(update, thread_mode: Parser.thread_mode!(opts[:thread_mode]))
     end
   end
 

@@ -8,6 +8,8 @@ defmodule Genswarms.Telegram.SpamGuard do
   """
 
   @max_buckets 10_000
+  # per-key entry cap when the rate limit is off (max_per_min: 0)
+  @max_entries 100
 
   @doc """
   Build a guard config from options.
@@ -30,12 +32,14 @@ defmodule Genswarms.Telegram.SpamGuard do
   def eval(map, key, text, ts, cfg) when is_map(map) do
     cfg = config(cfg)
     norm = normalize_text(text)
+    # store a hash, not the text: bounds memory per entry
+    hash = :erlang.phash2(norm)
 
     cond do
       not cfg.enabled ->
         {:pass, map}
 
-      cfg.max_chars > 0 and String.length(norm) > cfg.max_chars ->
+      cfg.max_chars > 0 and String.length(to_string(text)) > cfg.max_chars ->
         {:skip, "text_too_long", map}
 
       true ->
@@ -46,11 +50,12 @@ defmodule Genswarms.Telegram.SpamGuard do
             {:skip, "per_minute", Map.put(map, key, bucket)}
 
           cfg.max_repeat > 0 and norm != "" and
-              Enum.count(bucket, fn {_t, t} -> t == norm end) >= cfg.max_repeat ->
+              Enum.count(bucket, fn {_t, h} -> h == hash end) >= cfg.max_repeat ->
             {:skip, "repeat", Map.put(map, key, bucket)}
 
           true ->
-            {:pass, cap_buckets(Map.put(map, key, bucket ++ [{ts, norm}]))}
+            bucket = Enum.take(bucket ++ [{ts, hash}], -entry_cap(cfg))
+            {:pass, cap_buckets(Map.put(map, key, bucket))}
         end
     end
   end
@@ -59,6 +64,10 @@ defmodule Genswarms.Telegram.SpamGuard do
 
   def normalize_text(text),
     do: text |> to_string() |> String.downcase() |> String.split() |> Enum.join(" ")
+
+  # Keep enough entries to enforce both limits; never fewer than the fixed
+  # tail. With a rate limit on, the bucket stops at max_per_min anyway.
+  defp entry_cap(cfg), do: Enum.max([@max_entries, cfg.max_per_min, cfg.max_repeat])
 
   defp trim_window(bucket, cutoff), do: Enum.filter(bucket, fn {t, _} -> t >= cutoff end)
 

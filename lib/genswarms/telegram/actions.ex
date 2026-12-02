@@ -92,7 +92,7 @@ defmodule Genswarms.Telegram.Actions do
     infra: ~w(send_rich_raw send_chat_action)
   ]
 
-  @plumbing_actions ~w(send_batch slot_reply bind_session unbind_session typing audit)
+  @plumbing_actions ~w(emit send_batch slot_reply bind_session unbind_session turn typing chat_action audit)
 
   @entries_agent for {group, actions} <- @agent_groups,
                      action <- actions,

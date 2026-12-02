@@ -53,10 +53,9 @@ used. Consumers that do not want dynamic GenSwarms spawning can inject their own
 - `Genswarms.Telegram.Store.File` and `Context.MemoryMd` — minimal local
   adapters for bot transport state and optional durable per-conversation
   `MEMORY.md`.
-- `priv/reply.sh` — agent reply helper using `GENSWARMS_TELEGRAM_CONVERSATION_ID`
-  and `GENSWARMS_TELEGRAM_SENDER_OBJECT`. The helper does not include a Telegram
-  target in the payload; the sender must resolve the target from the caller's bound
-  slot identity.
+- `priv/reply.sh` — agent reply helper using `GENSWARMS_TELEGRAM_SENDER_OBJECT`.
+  The helper does not include a Telegram target in the payload; the sender must
+  resolve the target from the caller's bound slot identity.
 
 ## What Hosts Provide
 
@@ -72,7 +71,28 @@ default runtime uses a bounded opaque slot pool; if a slot is reused it unbinds
 the previous conversation before binding the new one. GenSwarms object binding is
 serialized with an object-state barrier before user text is delivered. Production
 systems can replace the runtime when they need a different persistence, spawn, or
-eviction policy.
+eviction policy. Set `session_opts.inject_conversation_env: false` to omit the raw
+conversation ID from `session.env` and bwrap, Docker, or local backend environments;
+slot binding continues to use the host-side ID. The option defaults to `true`.
+Hosts seeking an identity-free agent-visible workspace path must also set
+`workspace_by: :slot` (or use a pattern without `{conversation_id}`).
+
+Hosts can observe the default runtime with an optional
+`session_opts.runtime_events` function, `fn event, session, context -> ... end`.
+Events: `:cold_spawn_started` (a fresh slot, before the agent is spawned and the
+first turn delivered), `:session_busy` (agent inbox full), `:delivery_delayed`
+(agent still initializing) and `:delivery_failed` (any other delivery error or
+exit). `session` is the runtime's own slot state and `context` holds only
+`:reason`; message text is never passed. The package sends no user-facing copy;
+the hook decides whether to notify, log or ignore. Hook errors are logged and
+swallowed. Without the hook the runtime behaves as before.
+
+Delivery errors repeat. When delivery returns an error such as
+`{:error, :inbox_full}`, ingress keeps the update and retries it on every poll
+cycle until it succeeds, so `:session_busy` (and likewise `:delivery_delayed`
+or `:delivery_failed`) fires again for the same message on each retry.
+`:cold_spawn_started` fires only once. A host that notifies the user from the
+hook must de-duplicate, e.g. once per conversation and reason.
 
 For delayed agent completions, hosts can call the native sender callback
 `handle_agent_reply(from, text, context, state)` with immutable turn metadata:
@@ -99,7 +119,8 @@ continues to use the caller's current binding, regardless of payload context.
 - Swarmidx ref: `swarmidx:genlayerlabs/genswarms-telegram@0.6.3`.
 - Sender object: `:telegram_sender`
 - Ingress object: `:telegram_ingress`
-- Agent conversation env: `GENSWARMS_TELEGRAM_CONVERSATION_ID`
+- Agent conversation env: `GENSWARMS_TELEGRAM_CONVERSATION_ID`, injected by
+  default; disable with `session_opts.inject_conversation_env: false`.
 - Reply helper sender env: `GENSWARMS_TELEGRAM_SENDER_OBJECT`
 - Linux state dir: `${XDG_STATE_HOME:-$HOME/.local/state}/genswarms/telegram`
 - Workspace root: `${TMPDIR:-/tmp}/genswarms-telegram`
@@ -118,13 +139,30 @@ Normal CI should use `Client.Fake`. Live Telegram smoke tests should be explicit
 release checks with disposable credentials, because `getUpdates` is single-consumer
 per bot token.
 
+With `poll_enabled: true`, `Ingress.init/1` first takes a host-local lock per
+bot token: a Unix-domain socket, abstract on Linux and a file in `/tmp`
+elsewhere (never under `TMPDIR`, so every process on the host agrees), named by
+a hash of the fingerprint of the token `getUpdates` uses, or of `bot_ref` when
+no token resolves; never the raw token. A second ingress polling the same token
+on the same host fails to start with `{:error, {:poll_locked, key}}` before its
+first poll. The lock is released in `terminate/2`, and by the OS if the owner
+dies. Any other lock error (lock dir not writable) is logged and polling
+continues without the guard. `poll_enabled: false` (webhook-only, injected
+updates) takes no lock; set `poll_guard: false` to opt out for custom poller
+setups. Pollers on other hosts still surface only as `conflict_count`.
+
 ## Poller health
 
 Ingress state carries two extra fields for whoever operates the poll loop:
 `last_poll_ok_ms` (timestamp of the last poll that finished without error)
 and `conflict_count` (bumped only on a `getUpdates` 409, never on other poll
 failures). Both surface in `{"action":"status"}` alongside the existing
-`poll_failures`.
+`poll_failures`, plus `poll_enabled` (`false` means polling is off, not
+unhealthy) and `last_error` (inspected reason of the latest poll error or poll
+task crash; `nil` again after the next successful poll). `ok` in `status`
+only means the object answered; read poll health from `poll_enabled`,
+`poll_failures` and `last_error`. `last_error` is truncated and has the bot
+token replaced with `[REDACTED]`.
 
 A host can also inject `poll_health_sink` — a 1-arity fun in ingress config,
 called after every poll result (success and failure alike) with
@@ -162,6 +200,44 @@ evaluates `health_rules` — there is no observer that implements the grammar.
 Until one is wired up, `telegram_poller.health_rules` is just data returned
 alongside the numbers.
 
+## Inbound spam guard
+
+Off by default. Set `spam_guard` in ingress config to gate addressed text
+messages after the addressing checks and before any session spawn or delivery:
+
+- `spam_guard: true` — built-in `SpamGuard` defaults (60s window, 6 messages
+  per `{chat_id, user_id}`, 3 repeats of the same normalized text, 3000 chars).
+- `spam_guard: %{window: 60, max_per_min: 6, max_repeat: 3, max_chars: 3_000}`
+  — tune any limit; `0` disables that limit.
+- `spam_guard: fn event -> :pass | {:skip, reason} end` — host policy instead.
+
+Skipped messages never reach the session runtime; they return
+`%{ok: true, skipped: reason}` and fire `on_skipped/4` like other skips
+(`"text_too_long"`, `"per_minute"`, `"repeat"`). Guard state is bounded:
+entries store a text hash, each key keeps at most the larger of 100,
+`max_per_min` and `max_repeat` entries (both limits must be at most 1000), and past 10,000 keys the least-recent half is
+evicted. `max_chars` counts the raw text. A raising host fun is logged and the
+message passes; any other `spam_guard` value raises at boot.
+
+## Topic thread normalization
+
+Telegram sets `message_thread_id` on any group reply (it is the reply-chain
+root), not only on forum topics. `thread_mode` in ingress config (or the
+`thread_mode:` option of `Parser.parse_update/2` and `Webhook.parse/3`) picks
+how it maps to `tg:<chat_id>:<thread_id>`, for messages and callbacks alike:
+
+- `:forum_topics_only` (default) — only messages with `is_topic_message` keep
+  their thread; ordinary group replies stay in the main conversation, thread `0`.
+- `:telegram_strict` — use `message_thread_id` whenever present (each reply
+  chain becomes its own conversation).
+- `fn message -> thread_id end` (Elixir config only) — gets the raw Telegram
+  message map and must return a non-negative integer or integer string (`0` =
+  main conversation). A raise or any other return is logged and falls back to
+  `:forum_topics_only`.
+
+The two modes may be given as strings (JSON config). Any other value raises at
+boot.
+
 ## Security Model
 
 Agents do not choose Telegram targets. Sender binds an opaque slot to a
@@ -186,6 +262,29 @@ By default, `Ingress` uses `memory_policy: :none`, so no durable `MEMORY.md`
 files are created unless the host opts in. `memory_policy: :dm_only` persists
 only private chats; `memory_policy: :all` also persists group and topic context.
 
+## Callback Namespaces
+
+Inline-keyboard callbacks outlive the process that sent them. When several
+workspaces or deployments share one bot (or one dev router), a button pressed
+on an old message can reach a process that never created it. Enable the guard
+in each deployment with its own key:
+
+```elixir
+callback_namespace: %{prefix: "ns", key: "workspace-a"}
+```
+
+Build button data with `Genswarms.Telegram.CallbackNamespace.wrap(payload, ns)`,
+which produces `<prefix>:<key>:<payload>`. Ingress then acks every callback and:
+
+- `<prefix>:<own key>:<payload>` — routed to the command router as `<payload>`;
+- `<prefix>:<other key>:...` — skipped as `foreign_callback_namespace`;
+- anything else under `<prefix>:` (missing or empty key) — skipped as
+  `malformed_callback_namespace`;
+- data without the prefix — routed unchanged, as before.
+
+Default `nil` keeps every callback unchanged. Prefix and key must be non-empty
+and colon-free. Mind Telegram's 64-byte `callback_data` limit when choosing them.
+
 ## Object Protocol
 
 Ingress:
@@ -198,6 +297,7 @@ Sender:
 - `{"action":"reply","text":"...","reply_to_message_id":123}`
 - `{"action":"send","conversation_id":"tg:123:0","text":"..."}`
 - `{"action":"send","conversation_id":"tg:123:0","text":"Choose","reply_markup":{"keyboard":[["Yes","No"]],"resize_keyboard":true}}`
+- `{"action":"emit","conversation_id":"tg:123:0","text":"Status updated","buttons":[]}` (`emit_sources` only; also takes `photo` or `card`)
 - `{"action":"send_batch","recipients":[{"conversation_id":"tg:123:0"}],"text":"..."}`
 - `{"action":"progress","text":"...","conversation_id":"tg:123:0"}`
 - `{"action":"typing","conversation_id":"tg:123:0","message_id":123}`
@@ -316,12 +416,210 @@ Sender:
 - `{"action":"send_rich_raw","conversation_id":"tg:123:0","rich_message":{"html":"<h3>...</h3>"}}`
 - `{"action":"bind_session","slot":"telegram_agent_0","conversation_id":"tg:123:0"}`
 - `{"action":"unbind_session","slot":"telegram_agent_0"}`
+- `{"action":"turn","slot":"telegram_agent_0","conversation_id":"tg:123:0","reply_to_message_id":42}`
 - `{"action":"slot_reply","slot":"telegram_agent_0","content":"..."}`
 - `{"action":"audit"}`
 
 Configure `send_sources`, `progress_sources`, `typing_sources`, `batch_sources`,
 and `slot_reply_sources` when non-ingress objects need to target Telegram
 conversations directly.
+
+### Who may deliver where
+
+- **Bound agent replies**: an agent slot (`telegram_agent_*`) replies and the
+  sender uses the conversation ingress bound to that slot. Any
+  `conversation_id` in the payload is ignored; an unbound slot is refused.
+- **Slot replies**: an object in `slot_reply_sources` sends `slot_reply` for a
+  named slot. The target still comes from that slot's binding.
+- **Direct sends**: an object in `send_sources` supplies `conversation_id`
+  itself. This is the general explicit-target grant (default: the ingress).
+- **Deterministic emits**: an object in `emit_sources` (reminders, alerts,
+  workflow status) supplies a valid `conversation_id` for proactive delivery
+  on the send path (`send`, `send_card`, media, ...). It grants nothing else:
+  no `progress`, `slot_reply`, deletes or operator actions.
+- **Explicit emits**: the `emit` action is the auditable form of the above.
+  Only `emit_sources` may use it (`send_sources` alone is not enough), the
+  payload must carry a valid `conversation_id`, and it takes `text`, optional
+  `buttons`, `photo` or `card`. It renders through the normal send path
+  (formatting, chunking, parse-error fallback, delivery hooks with
+  `origin: :emit`) but is not an agent reply: it never consumes a pending
+  reply turn and is never held by the reply spam window.
+
+`emit_sources` entries are compared as strings, so `:reminders` and
+`"reminders"` match either way. Agent slot names never qualify, even if listed.
+Refused attempts make no Bot API call; they return an error and fire the
+`:action_refused` delivery effect.
+
+```elixir
+Sender.new(%{token: token, emit_sources: [:reminders, "status_watcher"]})
+```
+
+### Agent card guard (host-supplied safety hook)
+
+Some cards carry authority: buttons can stand for workflow confirms, admin
+controls or other callbacks only trusted code should produce. The package does
+not know your card schema, so it does not judge cards itself. Instead the host
+can pass a guard that sees every card or keyboard a bound agent slot tries to
+send:
+
+```elixir
+agent_card_guard: fn origin, card, sender_state ->
+  # origin: %{action: "send_card" | "reply" | "edit_reply_markup" | ...,
+  #           from: slot, slot: "telegram_agent_0", conversation_id: bound_cid,
+  #           reply_markup: the normalized keyboard that will really be sent}
+  # card: the agent's decoded card map, or nil for non-card actions
+  if forged?(origin.reply_markup), do: {:reject, :forged_action}, else: :allow
+end
+```
+
+`{module, fun, extra_args}` also works (called as
+`fun(origin, card, sender_state, ...extra_args)`). Any other non-nil value
+raises when the sender starts.
+
+- Runs for bound agent slots on `send_card` / `stream_card` / `edit_card`, and
+  on any other agent action whose payload carries `buttons` or `reply_markup`
+  (`reply`, `send`, media sends, `edit_message`, `edit_caption`,
+  `edit_reply_markup`, ...). Plain text with no keyboard skips it.
+- Trusted named objects and `:internal` emits are never checked.
+- `origin.reply_markup` is the keyboard after merging `reply_markup`, `buttons`
+  and card buttons. Once allowed, the message is pinned to exactly that
+  keyboard, so no other field can sneak in a different one.
+- `conversation_id` is the slot's bound conversation, never the agent's
+  requested target.
+- A rejection makes no Bot API call, replies `agent_card_rejected` to the
+  caller and reports `action_refused(from, %{action: ..., reason:
+  {:agent_card_rejected, reason}})` on `delivery_effects` for auditing.
+- Fails closed: a raise, throw or exit (`:guard_failed`) or any return other
+  than `:allow` / `{:reject, reason}` rejects the message. Unset (the default)
+  keeps the old behaviour.
+
+### Delivery feedback for tracked sends
+
+A trusted object that needs the Telegram `message_id` (e.g. to edit a status
+card later) adds an opaque `track` to `send` or `emit`:
+
+```json
+{"action":"emit","conversation_id":"tg:123:0","text":"Current status","track":{"kind":"status","id":"abc"}}
+```
+
+On success the sender messages the requester back:
+
+```json
+{"action":"delivery_sent","track":{"kind":"status","id":"abc"},"conversation_id":"tg:123:0","message_id":789,"kind":"text","status":"sent"}
+```
+
+- `track` must be a JSON object or string, at most 512 bytes encoded;
+  anything else from an authorized caller is refused with `:invalid_track`
+  before any Bot API call.
+- Feedback goes only to a named, unbound requesting object (never a bound or
+  agent slot, never internal jobs), and only when Telegram returned a
+  `message_id` (for chunked text, the last chunk's). `kind` is what Telegram
+  actually received (`text`, `photo` or `card`): a photo sent as text because
+  of a long text or a failed upload reports `text`.
+- Untracked sends, refused sources and failed sends get no feedback; failures
+  stay in the `audit` trail and the delivery hooks.
+
+### Trusted `slot_reply` content
+
+`slot_reply` lets a trusted helper object answer for an agent slot without
+knowing the Telegram target. The payload names only the slot; the sender
+resolves the conversation from its own slot binding, which only the binding
+authority (ingress) can set. A helper therefore cannot aim a reply at an
+arbitrary chat, and a stale or forged `conversation_id` in content has nothing
+to override. Agent slots themselves cannot use `slot_reply` (they answer with
+`reply`), even if listed in `slot_reply_sources`.
+
+By default content must be non-empty, at most 500 bytes, and must not contain
+`tg:`. Give a source a stricter (or different) contract with
+`slot_reply_validators`, keyed by source, as a 1-arity fun or an MFA (content
+is passed first):
+
+```elixir
+slot_reply_sources: [:validator_object, :discovery_object],
+slot_reply_validators: %{
+  validator_object: &MyHost.short_notice?/1,
+  discovery_object: {MyHost.Guard, :valid?, []}
+}
+```
+
+A configured validator replaces the default checks (content must still be
+non-empty text) and approves by returning `true` or `:ok`. Anything else, or a
+raise, rejects: nothing is sent, the caller gets `:invalid_slot_reply`, the
+host's `action_refused` effect fires with `reason: :slot_reply_rejected`, and
+the rejection is recorded in the delivery audit and dashboard status.
+
+### Typing leases for trusted helpers
+
+Trusted helpers listed in `chat_action_sources` (default: none) can hold the
+typing indicator for a bound slot while they work:
+`{"action":"chat_action","slot":"telegram_agent_0","state":"start"}` /
+`"state":"stop"`. The conversation comes from the slot binding; a message that
+names `conversation_id` is refused. Typing refreshes every 4s and ends on stop,
+reply, unbind, re-bind to another conversation, or after 15 typing
+calls (1 initial + 14 refreshes).
+
+### One reply per turn: `turn`
+
+`turn` is the safer binding message. The binding authority sends it once per
+inbound user turn; it binds the slot like `bind_session`, and each `turn`
+queues one reply allowance (FIFO, bounded, expiring), threaded to its message:
+
+- A `reply` from the slot (or host `handle_agent_reply/4` completion) goes to
+  the bound conversation, ignoring any `conversation_id` in the payload, and
+  spends the oldest allowance, threaded to that turn's `reply_to_message_id`.
+  A reply that names its own `reply_to_message_id` spends that entry instead
+  (a `nil` parent counts as not set). If the named message is not queued (for
+  example a duplicate answer to a message already answered), it may use an
+  unthreaded allowance; otherwise it is suppressed as `:turn_spent` and never
+  spends another message's allowance.
+- A delayed `handle_agent_reply/4` completion for a conversation the slot has
+  since left is delivered to that conversation without touching the new
+  conversation's allowances.
+- Empty or fully redacted replies send nothing and spend nothing.
+- Once the allowances run out, further replies from the slot make no Bot API call:
+  they are recorded in `audit` as `{:error, :turn_spent}` and reported via the
+  `reply_suppressed` effect with `origin: :turn_clamp`.
+- Each `turn` adds one allowance. Overlapping turns for the same conversation
+  queue in order (at most 20 per slot, oldest dropped): two user messages
+  before the agent answers allow two replies, threaded to the first message
+  and then the second. A `turn` without `reply_to_message_id` (for example a
+  wake) queues an unthreaded allowance. A `turn` for a different conversation
+  drops the queued ones. A repeated `turn` for a message already queued (a
+  retried delivery) adds nothing.
+- Each queued allowance counts as exactly one owed reply in its conversation,
+  so the spam window never holds its answer. An allowance that is answered,
+  expires, falls off the bound, or is cleared (a `turn` for another
+  conversation, `bind_session`, `unbind_session`) gives that owed reply back,
+  so typing stops once the remaining turns are answered. A retried `turn`
+  whose allowance had expired counts again.
+- Allowances expire after `turn_ttl_ms` (default 600000, 10 minutes; must be
+  a positive integer, checked at boot), so a turn the agent never answered
+  stops threading later replies to the old message.
+- A helper's `slot_reply` never spends the agent's allowance.
+- A `turn` flushes any held reply tail for the conversation first, like
+  `typing`. A `typing` and a `turn` for the same inbound message owe one reply,
+  whichever arrives first.
+- `unbind_session` clears the binding and the allowances; unbound agent slots
+  still fail closed.
+
+Compatibility: `bind_session` never arms a clamp and clears any earlier `turn`
+allowances for the slot, so slots bound with it keep multi-reply behaviour
+(subject to the conversation spam window). Only `reply` is clamped; `send`,
+cards, and media are not.
+
+`SessionRuntime.Default` sends `turn` by default, once per routed message or
+`agent_wake`, with `reply_to_message_id` set to the inbound user message (none
+for wakes and button presses). Ingress passes that id to `bind_session/4` as
+`opts.reply_to_message_id`, so custom runtimes can use it too.
+
+Behaviour change: under this default, extra `reply` parts within one turn are
+**dropped** (audit `{:error, :turn_spent}`, `reply_suppressed` effect), not
+held and coalesced as with `bind_session`. Hosts whose agents send multi-part
+answers should opt out:
+
+```elixir
+session_opts: %{binding_protocol: :bind_session}
+```
 
 Structured card usage is documented in [`docs/telegram-cards.md`](docs/telegram-cards.md).
 Example sender payloads are available in [`examples/card_actions.exs`](examples/card_actions.exs).
