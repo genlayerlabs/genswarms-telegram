@@ -143,6 +143,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
       typing_sources: Map.get(config, :typing_sources, [binding_authority]),
       batch_sources: Map.get(config, :batch_sources, []),
       slot_reply_sources: Map.get(config, :slot_reply_sources, []),
+      emit_sources: normalize_sources(Map.get(config, :emit_sources)),
       agent_surface: normalize_agent_surface(Map.get(config, :agent_surface, :standard)),
       named_surface: normalize_agent_surface(Map.get(config, :named_surface, [])),
       action_grants: normalize_action_grants(Map.get(config, :action_grants, %{})),
@@ -413,15 +414,21 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp authorize_named_agent_action(from, action, group, msg, state, caller) do
+    emit? = action != "progress" and emitter?(from, state)
+
     direct_sources =
-      case action do
-        "progress" -> state.progress_sources
-        _action -> state.send_sources
+      cond do
+        emit? -> [from]
+        action == "progress" -> state.progress_sources
+        true -> state.send_sources
       end
 
     case direct_target(from, Map.get(msg, "conversation_id") || to_string(from), direct_sources) do
-      {:ok, cid} -> {:ok, %{class: :agent, group: group, caller: caller.kind, target: cid}}
-      {:error, reason} -> {:error, reason}
+      {:ok, cid} ->
+        {:ok, %{class: :agent, group: group, caller: caller.kind, target: cid, emitter: emit?}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -3489,7 +3496,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
     cond do
       targetless_agent_action?(action, group) -> true
       delete_action?(action) -> operator_granted?(from, :message_ops, state)
-      true -> from in state.send_sources
+      true -> from in state.send_sources or emitter?(from, state)
     end
   end
 
@@ -3613,6 +3620,9 @@ defmodule Genswarms.Telegram.Objects.Sender do
           _other -> {:error, :invalid_conversation_id}
         end
 
+      %{emitter: true, target: cid} ->
+        {:ok, cid}
+
       _gate ->
         resolve_target(from, Map.get(msg, "conversation_id"), state, direct_sources)
     end
@@ -3677,6 +3687,18 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp agent_like?(from, state), do: String.starts_with?(from, state.slot_prefix <> "_")
+
+  # Deterministic emitters (`emit_sources`) may supply an explicit
+  # conversation_id. Agent slot identities never qualify, bound or not.
+  defp emitter?(from, state) do
+    from_s = to_string(from)
+
+    from_s in state.emit_sources and not agent_like?(from_s, state) and
+      not Map.has_key?(state.slots, from_s)
+  end
+
+  defp normalize_sources(l) when is_list(l), do: Enum.map(l, &to_string/1)
+  defp normalize_sources(_), do: []
 
   defp prepare_delivery(from, cid, :reply, state) do
     if (agent_slot?(from, state) or agent_like?(to_string(from), state)) and
