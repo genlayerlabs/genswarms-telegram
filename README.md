@@ -87,6 +87,13 @@ exit). `session` is the runtime's own slot state and `context` holds only
 the hook decides whether to notify, log or ignore. Hook errors are logged and
 swallowed. Without the hook the runtime behaves as before.
 
+Delivery errors repeat. When delivery returns an error such as
+`{:error, :inbox_full}`, ingress keeps the update and retries it on every poll
+cycle until it succeeds, so `:session_busy` (and likewise `:delivery_delayed`
+or `:delivery_failed`) fires again for the same message on each retry.
+`:cold_spawn_started` fires only once. A host that notifies the user from the
+hook must de-duplicate, e.g. once per conversation and reason.
+
 For delayed agent completions, hosts can call the native sender callback
 `handle_agent_reply(from, text, context, state)` with immutable turn metadata:
 
