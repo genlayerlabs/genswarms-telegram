@@ -498,8 +498,12 @@ window). Only `reply` is clamped; `send`, cards, and media are not.
 `SessionRuntime.Default` sends `turn` by default, once per routed message or
 `agent_wake`, with `reply_to_message_id` set to the inbound user message (none
 for wakes and button presses). Ingress passes that id to `bind_session/4` as
-`opts.reply_to_message_id`, so custom runtimes can use it too. Agents that
-answer one turn with several `reply` calls should opt out:
+`opts.reply_to_message_id`, so custom runtimes can use it too.
+
+Behaviour change: under this default, extra `reply` parts within one turn are
+**dropped** (audit `{:error, :turn_spent}`, `reply_suppressed` effect), not
+held and coalesced as with `bind_session`. Hosts whose agents send multi-part
+answers should opt out:
 
 ```elixir
 session_opts: %{binding_protocol: :bind_session}
