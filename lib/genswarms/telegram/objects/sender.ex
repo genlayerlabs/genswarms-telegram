@@ -25,6 +25,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
   @audit_max 1_000
   @track_max_bytes 512
+  @delivered_method {__MODULE__, :delivered_method}
   @caption_limit 1_024
   @inbound_max 8
   @turn_queue_max 20
@@ -208,7 +209,6 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
   def handle_message(from, message, state) do
     with {:ok, msg} <- decode(from, message, state),
-         :ok <- validate_track(msg, state),
          {:ok, state} <- dispatch(from, msg, Map.delete(state, :last_delivery)) do
       delivery_feedback(from, msg, state)
     else
@@ -359,14 +359,16 @@ defmodule Genswarms.Telegram.Objects.Sender do
   defp dispatch(from, %{"action" => action} = msg, state) do
     case authorize_action(from, action, msg, state) do
       {:ok, gate} ->
-        case guard_agent_card(from, action, msg, gate, state) do
-          {:allow, msg} ->
-            dispatch_authorized(from, Map.put(msg, @gate_key, gate), state)
+        with :ok <- validate_track(msg, state) do
+          case guard_agent_card(from, action, msg, gate, state) do
+            {:allow, msg} ->
+              dispatch_authorized(from, Map.put(msg, @gate_key, gate), state)
 
-          {:reject, reason} ->
-            reason = {:agent_card_rejected, reason}
-            _ = maybe_effect(state, :action_refused, [from, %{action: action, reason: reason}])
-            {:error, reason, state}
+            {:reject, reason} ->
+              reason = {:agent_card_rejected, reason}
+              _ = maybe_effect(state, :action_refused, [from, %{action: action, reason: reason}])
+              {:error, reason, state}
+          end
         end
 
       {:error, :unbound_slot} when action == "reply" ->
@@ -2975,6 +2977,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
   defp do_dispatch_payload(payload, state, fallback_text) do
     method = Map.get(payload, :_method, :send_message)
     telegram_payload = Map.delete(payload, :_method)
+    note_delivered(method)
 
     cond do
       state.dry_run ->
@@ -2998,6 +3001,8 @@ defmodule Genswarms.Telegram.Objects.Sender do
               do:
                 _ =
                   Adapter.call(state.delivery_effects, :photo_fallback, [telegram_payload, reason])
+
+            note_delivered(:send_message)
 
             telegram_payload
             |> Map.delete(:photo)
@@ -3430,8 +3435,12 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
   defp dispatch_client_method(:send_rich_message, payload, state, fallback_text) do
     case Client.send_rich_message(state.client, payload, client_opts(state)) do
-      {:error, {:parse_error, _}} -> rich_plain_fallback(payload, state, fallback_text)
-      other -> other
+      {:error, {:parse_error, _}} ->
+        note_delivered(:send_message)
+        rich_plain_fallback(payload, state, fallback_text)
+
+      other ->
+        other
     end
   end
 
@@ -3560,7 +3569,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
     end
 
     # ponytail: one slot, read right after dispatch by delivery_feedback/3.
-    Map.put(state, :last_delivery, {cid, result})
+    Map.put(state, :last_delivery, {cid, result, Process.delete(@delivered_method)})
   end
 
   # Optional `track` on `send`/`emit`: an opaque JSON object or string the
@@ -3589,18 +3598,18 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
   # Best-effort success report to the trusted requester only: never to agent
   # slots or internal jobs, and only when Telegram returned a message_id.
-  defp delivery_feedback(from, %{"action" => action, "track" => track} = msg, state)
+  defp delivery_feedback(from, %{"action" => action, "track" => track}, state)
        when action in ["send", "emit"] and not is_nil(track) and
-              (is_atom(from) or is_binary(from)) and from != :internal do
-    with false <- agent_like?(to_string(from), state),
-         {cid, result} <- Map.get(state, :last_delivery),
+              (is_atom(from) or is_binary(from)) do
+    with %{kind: :named_object} <- caller_scope(from, state),
+         {cid, result, method} <- Map.get(state, :last_delivery),
          {:ok, message_id} <- message_id_from_result(result) do
       feedback = %{
         action: "delivery_sent",
         track: track,
         conversation_id: cid,
         message_id: message_id,
-        kind: feedback_kind(msg),
+        kind: delivered_kind(method),
         status: "sent"
       }
 
@@ -3612,9 +3621,15 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
   defp delivery_feedback(_from, _msg, state), do: {:noreply, Map.delete(state, :last_delivery)}
 
-  defp feedback_kind(%{"card" => card}) when not is_nil(card), do: "card"
-  defp feedback_kind(%{"photo" => photo}) when is_binary(photo) and photo != "", do: "photo"
-  defp feedback_kind(_msg), do: "text"
+  defp delivered_kind(:send_photo), do: "photo"
+  defp delivered_kind(:send_rich_message), do: "card"
+  defp delivered_kind(_method), do: "text"
+
+  # The Bot API method that actually carried the last message, fallbacks
+  # included, so `delivery_sent.kind` tells the requester edit_message from
+  # edit_caption. ponytail: process key because the sender is synchronous;
+  # thread it through dispatch_payload's return if delivery ever goes async.
+  defp note_delivered(method), do: Process.put(@delivered_method, method)
 
   defp maybe_after_delivery(state, delivery, outcome, meta) do
     if Adapter.exported?(state.delivery_effects, :after_delivery, 3) do

@@ -508,10 +508,13 @@ On success the sender messages the requester back:
 ```
 
 - `track` must be a JSON object or string, at most 512 bytes encoded;
-  anything else is refused with `:invalid_track` before any Bot API call.
-- Feedback goes only to the requesting object, never to agent slots or
-  internal jobs, and only when Telegram returned a `message_id` (for chunked
-  text, the last chunk's). `kind` is `text`, `photo` or `card`.
+  anything else from an authorized caller is refused with `:invalid_track`
+  before any Bot API call.
+- Feedback goes only to a named, unbound requesting object (never a bound or
+  agent slot, never internal jobs), and only when Telegram returned a
+  `message_id` (for chunked text, the last chunk's). `kind` is what Telegram
+  actually received (`text`, `photo` or `card`): a photo sent as text because
+  of a long text or a failed upload reports `text`.
 - Untracked sends, refused sources and failed sends get no feedback; failures
   stay in the `audit` trail and the delivery hooks.
 
