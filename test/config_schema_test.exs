@@ -12,7 +12,7 @@ defmodule Genswarms.Telegram.ConfigSchemaTest do
                    binding_authority binding_sinks wake_sources inject_sources
                    memory_policy poll_enabled poll_guard
                    poll_interval_ms poll_timeout_s allowed_updates
-                   poll_health_sink)
+                   poll_health_sink callback_namespace)
 
   defp schema do
     Path.join(__DIR__, "../swarm-object.json")

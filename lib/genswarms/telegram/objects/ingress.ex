@@ -79,6 +79,8 @@ defmodule Genswarms.Telegram.Objects.Ingress do
       conflict_count: 0,
       last_error: nil,
       poll_health_sink: Map.get(config, :poll_health_sink),
+      callback_namespace:
+        Genswarms.Telegram.CallbackNamespace.normalize(Map.get(config, :callback_namespace)),
       allowed_updates:
         Map.get(config, :allowed_updates, [
           "message",
@@ -382,7 +384,15 @@ defmodule Genswarms.Telegram.Objects.Ingress do
   defp handle_event(%{type: :callback, callback_query_id: id} = event, state) do
     _ = Client.answer_callback_query(state.client, %{callback_query_id: id}, client_opts(state))
     _ = maybe_upsert_identity(state, event)
-    route_command(:callback, event, state)
+
+    case Genswarms.Telegram.CallbackNamespace.classify(
+           Map.get(event, :data),
+           state.callback_namespace
+         ) do
+      {:ok, data} -> route_command(:callback, Map.put(event, :data, data), state)
+      :foreign -> skip_event(event, "foreign_callback_namespace", state)
+      :malformed -> skip_event(event, "malformed_callback_namespace", state)
+    end
   end
 
   defp handle_event(%{type: :non_text} = event, state) do
