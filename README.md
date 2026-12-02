@@ -495,6 +495,16 @@ Compatibility: `bind_session` is unchanged and does not arm a clamp, so slots th
 never received a `turn` keep multi-reply behaviour (subject to the conversation spam
 window). Only `reply` is clamped; `send`, cards, and media are not.
 
+`SessionRuntime.Default` sends `turn` by default, once per routed message or
+`agent_wake`, with `reply_to_message_id` set to the inbound user message (none
+for wakes and button presses). Ingress passes that id to `bind_session/4` as
+`opts.reply_to_message_id`, so custom runtimes can use it too. Agents that
+answer one turn with several `reply` calls should opt out:
+
+```elixir
+session_opts: %{binding_protocol: :bind_session}
+```
+
 Structured card usage is documented in [`docs/telegram-cards.md`](docs/telegram-cards.md).
 Example sender payloads are available in [`examples/card_actions.exs`](examples/card_actions.exs).
 

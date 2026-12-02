@@ -4,6 +4,9 @@
 
 - Sender: add the `turn` control message — binds a slot and arms exactly one
   agent reply until the next `turn`; `bind_session` is unchanged.
+- Session runtime: the default runtime binds with `turn` (one reply per
+  routed message, threaded to it). `session_opts.binding_protocol:
+  :bind_session` restores multi-reply slots.
 - Parser/Ingress: `thread_mode` option (`parse_update/2`, ingress config,
   webhook opts). Default `:forum_topics_only` keeps ordinary group replies in
   thread `0` (only `is_topic_message` keeps its thread); `:telegram_strict`
