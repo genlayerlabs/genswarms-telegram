@@ -323,6 +323,29 @@ Configure `send_sources`, `progress_sources`, `typing_sources`, `batch_sources`,
 and `slot_reply_sources` when non-ingress objects need to target Telegram
 conversations directly.
 
+### Who may deliver where
+
+- **Bound agent replies**: an agent slot (`telegram_agent_*`) replies and the
+  sender uses the conversation ingress bound to that slot. Any
+  `conversation_id` in the payload is ignored; an unbound slot is refused.
+- **Slot replies**: an object in `slot_reply_sources` sends `slot_reply` for a
+  named slot. The target still comes from that slot's binding.
+- **Direct sends**: an object in `send_sources` supplies `conversation_id`
+  itself. This is the general explicit-target grant (default: the ingress).
+- **Deterministic emits**: an object in `emit_sources` (reminders, alerts,
+  workflow status) supplies a valid `conversation_id` for proactive delivery
+  on the send path (`send`, `send_card`, media, ...). It grants nothing else:
+  no `progress`, `slot_reply`, deletes or operator actions.
+
+`emit_sources` entries are compared as strings, so `:reminders` and
+`"reminders"` match either way. Agent slot names never qualify, even if listed.
+Refused attempts make no Bot API call; they return an error and fire the
+`:action_refused` delivery effect.
+
+```elixir
+Sender.new(%{token: token, emit_sources: [:reminders, "status_watcher"]})
+```
+
 Structured card usage is documented in [`docs/telegram-cards.md`](docs/telegram-cards.md).
 Example sender payloads are available in [`examples/card_actions.exs`](examples/card_actions.exs).
 
