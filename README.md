@@ -156,7 +156,10 @@ and `conflict_count` (bumped only on a `getUpdates` 409, never on other poll
 failures). Both surface in `{"action":"status"}` alongside the existing
 `poll_failures`, plus `poll_enabled` (`false` means polling is off, not
 unhealthy) and `last_error` (inspected reason of the latest poll error or poll
-task crash; `nil` again after the next successful poll).
+task crash; `nil` again after the next successful poll). `ok` in `status`
+only means the object answered; read poll health from `poll_enabled`,
+`poll_failures` and `last_error`. `last_error` is truncated and has the bot
+token replaced with `[REDACTED]`.
 
 A host can also inject `poll_health_sink` — a 1-arity fun in ingress config,
 called after every poll result (success and failure alike) with

@@ -60,3 +60,55 @@ defmodule Genswarms.Telegram.Objects.IngressPollHealthTest do
     assert s["last_error"] =~ "boom"
   end
 end
+
+defmodule Genswarms.Telegram.Objects.IngressPollHealthRedactionTest do
+  use ExUnit.Case
+
+  import ExUnit.CaptureLog
+
+  alias Genswarms.Telegram.Objects.Ingress
+
+  @token "123456:SECRET-poll-health-token"
+
+  defmodule CrashClient do
+    # function_clause on purpose: the crash reason carries the call args (token)
+    def request(:never, _payload, _opts), do: :ok
+  end
+
+  defmodule LeakyErrorClient do
+    def request(_method, _payload, opts), do: {:error, {:bad, opts}}
+  end
+
+  defp poll_once(client) do
+    {:ok, state} = Ingress.init(%{bot_token: @token, client: client})
+    {:noreply, state} = Ingress.handle_info(:poll, state)
+    ref = state.poll_ref
+
+    msg =
+      receive do
+        {:telegram_poll_result, _} = m -> m
+        {:DOWN, ^ref, :process, _, _} = m -> m
+      after
+        5_000 -> flunk("no poll outcome")
+      end
+
+    {{:noreply, state}, _log} = with_log(fn -> Ingress.handle_info(msg, state) end)
+    {:reply, json, _} = Ingress.handle_message(:test, ~s({"action":"status"}), state)
+    json
+  end
+
+  test "a crashing poll task never leaks the token into status" do
+    capture_log(fn ->
+      json = poll_once(CrashClient)
+      assert json =~ "last_error"
+      assert Jason.decode!(json)["last_error"] =~ "[REDACTED]"
+      refute json =~ @token
+    end)
+  end
+
+  test "a poll error carrying the token never leaks it into status" do
+    json = poll_once(LeakyErrorClient)
+    assert Jason.decode!(json)["last_error"] =~ "[REDACTED]"
+    refute json =~ @token
+  end
+end
