@@ -142,6 +142,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
       slot_prefix: Map.get(config, :slot_prefix, "telegram_agent"),
       slots: restore_bindings(delivery_effects),
       turns: %{},
+      typed: %{},
       turn_ttl_ms: validate_turn_ttl!(Map.get(config, :turn_ttl_ms, 600_000)),
       send_sources: Map.get(config, :send_sources, [binding_authority]),
       progress_sources: Map.get(config, :progress_sources, [binding_authority]),
@@ -314,7 +315,9 @@ defmodule Genswarms.Telegram.Objects.Sender do
          %{
            state
            | typing: Map.delete(state.typing, cid),
-             owed: Map.delete(state.owed, cid),
+             # typing credits lapse with the indicator; queued turns keep theirs
+             owed: put_owed(state.owed, cid, turn_credits(state, cid)),
+             typed: Map.delete(state.typed, cid),
              chat_leases: drop_leases_for(state.chat_leases, cid),
              ingress_typing: MapSet.delete(state.ingress_typing, cid),
              typing_refs: Map.delete(state.typing_refs, cid),
@@ -650,8 +653,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
       slot = to_string(slot)
       state = rebind_chat_lease(slot, cid, state)
       # bind_session opts the slot out of the turn clamp
-      {:ok,
-       %{state | slots: Map.put(state.slots, slot, cid), turns: Map.delete(state.turns, slot)}}
+      {:ok, %{drop_turns(state, slot) | slots: Map.put(state.slots, slot, cid)}}
     else
       {:error, :unauthorized_binding, state}
     end
@@ -661,7 +663,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
     if from == state.binding_authority do
       slot = to_string(slot)
       state = stop_chat_lease(slot, state)
-      {:ok, %{state | slots: Map.delete(state.slots, slot), turns: Map.delete(state.turns, slot)}}
+      {:ok, %{drop_turns(state, slot) | slots: Map.delete(state.slots, slot)}}
     else
       {:error, :unauthorized_binding, state}
     end
@@ -682,31 +684,33 @@ defmodule Genswarms.Telegram.Objects.Sender do
       # Overlapping turns in one conversation queue (FIFO, bounded, oldest
       # dropped, expiring after turn_ttl_ms); a turn for another conversation
       # replaces stale parents. A retried turn (same integer parent) is a no-op.
-      # Entries the TTL or the bound drop give back their owed credit.
-      {queue, released, queued?} =
+      # Every queued entry carries exactly one `owed` credit in its chat, so
+      # the spam window can't hold its reply; entries dropped by the TTL, the
+      # bound, or a move to another chat give their credit back there.
+      {queue, dropped, old_cid, queued?} =
         case Map.get(state.turns, slot) do
           %{cid: ^cid, queue: q0} ->
             live = live_turns(q0, now, state)
             queued? = is_integer(parent) and List.keymember?(live, parent, 0)
             q = if queued?, do: live, else: live ++ [{parent, now}]
             kept = Enum.take(q, -@turn_queue_max)
-            {kept, length(q0) - length(live) + length(q) - length(kept), queued?}
+            {kept, length(q0) - length(live) + length(q) - length(kept), cid, queued?}
 
-          _ ->
-            {[{parent, now}], 0, false}
+          %{cid: old_cid, queue: q0} ->
+            {[{parent, now}], length(q0), old_cid, false}
+
+          nil ->
+            {[{parent, now}], 0, cid, false}
         end
 
-      # the turn owes its reply, so the conversation spam window can't hold
-      # it (owe_once: no double count with `typing`; a retried turn already
-      # queued owes nothing, even if its id aged out of the inbound cache); a
-      # held tail from the previous turn flushes first, as in `typing`
-      owe = if queued?, do: &note_inbound/3, else: &owe_once/3
+      # a held tail from the previous turn flushes first, as in `typing`
+      credit = if queued?, do: &note_inbound/3, else: &credit_turn/3
 
       state =
         slot
         |> rebind_chat_lease(cid, state)
-        |> owe.(cid, parent)
-        |> release_owed(cid, released)
+        |> credit.(cid, parent)
+        |> release_owed(old_cid, dropped)
         |> then(&flush_held(cid, &1))
 
       {:ok,
@@ -725,7 +729,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
       state =
         if from == state.binding_authority do
           state
-          |> owe_once(cid, Map.get(msg, "message_id"))
+          |> credit_typing(cid, Map.get(msg, "message_id"))
           # a held tail from the PREVIOUS turn flushes now, so it lands before
           # the answer to this new message (order preserved for the user)
           |> then(&flush_held(cid, &1))
@@ -4278,12 +4282,56 @@ defmodule Genswarms.Telegram.Objects.Sender do
   defp note_inbound(state, _cid, _id), do: state
 
   # `typing` and `turn` can both announce one inbound message, in either order:
-  # owe its reply once. Id-less announcements always owe one.
-  defp owe_once(state, cid, id) do
-    seen? = is_integer(id) and id in Map.get(state.inbound, cid, [])
+  # owe its reply once. `typing` owes nothing for a message it already saw or a
+  # queued turn already carries; otherwise it owes one and remembers the id
+  # (`typed`) so a later `turn` adopts that credit instead of adding another.
+  defp credit_typing(state, cid, id) do
+    seen? =
+      is_integer(id) and (id in Map.get(state.inbound, cid, []) or queued_turn?(state, cid, id))
+
     state = note_inbound(state, cid, id)
 
-    if seen?, do: state, else: %{state | owed: Map.update(state.owed, cid, 1, &(&1 + 1))}
+    cond do
+      seen? ->
+        state
+
+      is_integer(id) ->
+        typed = Enum.take([id | Map.get(state.typed, cid, [])], @inbound_max)
+        %{add_owed(state, cid) | typed: Map.put(state.typed, cid, typed)}
+
+      true ->
+        add_owed(state, cid)
+    end
+  end
+
+  # A new queue entry carries one credit: adopt `typing`'s for its message, or add one.
+  defp credit_turn(state, cid, parent) do
+    state = note_inbound(state, cid, parent)
+    typed = Map.get(state.typed, cid, [])
+
+    if is_integer(parent) and parent in typed,
+      do: %{state | typed: Map.put(state.typed, cid, List.delete(typed, parent))},
+      else: add_owed(state, cid)
+  end
+
+  defp add_owed(state, cid), do: %{state | owed: Map.update(state.owed, cid, 1, &(&1 + 1))}
+
+  defp put_owed(owed, cid, 0), do: Map.delete(owed, cid)
+  defp put_owed(owed, cid, n), do: Map.put(owed, cid, n)
+
+  defp queued_turn?(state, cid, id) do
+    Enum.any?(state.turns, fn {_slot, t} -> t.cid == cid and List.keymember?(t.queue, id, 0) end)
+  end
+
+  defp turn_credits(state, cid) do
+    for {_slot, %{cid: ^cid, queue: q}} <- state.turns, reduce: 0, do: (n -> n + length(q))
+  end
+
+  defp drop_turns(state, slot) do
+    case Map.pop(state.turns, slot) do
+      {nil, _turns} -> state
+      {%{cid: cid, queue: q}, turns} -> release_owed(%{state | turns: turns}, cid, length(q))
+    end
   end
 
   def validate_reply_tag(cid, id, state) when is_integer(id) do
