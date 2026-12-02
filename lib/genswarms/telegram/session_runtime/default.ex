@@ -13,6 +13,7 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
   """
 
   @behaviour Genswarms.Telegram.SessionRuntime
+  require Logger
   @pool_table :genswarms_telegram_session_runtime_default_pools
 
   @impl true
@@ -49,6 +50,8 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
       fresh?: fresh?
     }
 
+    if fresh?, do: emit(opts, :cold_spawn_started, session, %{})
+
     with :ok <- maybe_spawn_agent(session, opts) do
       {:ok, session}
     end
@@ -73,10 +76,26 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
 
   @impl true
   def deliver_to_session(session, text, opts) do
-    case Map.get(opts, :deliver) do
-      fun when is_function(fun, 2) -> fun.(session, text)
-      nil -> deliver_with_genswarms(session, text, opts)
+    result =
+      try do
+        case Map.get(opts, :deliver) do
+          fun when is_function(fun, 2) -> fun.(session, text)
+          nil -> deliver_with_genswarms(session, text, opts)
+        end
+      catch
+        :exit, reason ->
+          emit(opts, :delivery_failed, session, %{reason: {:exit, reason}})
+          exit(reason)
+      end
+
+    case result do
+      {:error, :inbox_full} -> emit(opts, :session_busy, session, %{reason: :inbox_full})
+      {:error, :agent_initializing = r} -> emit(opts, :delivery_delayed, session, %{reason: r})
+      {:error, reason} -> emit(opts, :delivery_failed, session, %{reason: reason})
+      _ -> :ok
     end
+
+    result
   end
 
   @impl true
@@ -89,6 +108,27 @@ defmodule Genswarms.Telegram.SessionRuntime.Default do
   def workspace_root(opts \\ %{}) do
     Map.get(opts, :workspace_root) ||
       Path.join(System.get_env("TMPDIR") || "/tmp", "genswarms-telegram")
+  end
+
+  # Opt-in `session_opts.runtime_events` hook: `fn event, session, context`.
+  # Only runtime state is passed (never message text); a failing hook is
+  # swallowed so it can never break ingress.
+  defp emit(opts, event, session, context) do
+    case Map.get(opts, :runtime_events) do
+      fun when is_function(fun, 3) ->
+        try do
+          fun.(event, session, context)
+        rescue
+          error -> Logger.warning("runtime_events hook raised: " <> Exception.message(error))
+        catch
+          kind, reason -> Logger.warning("runtime_events hook #{kind}: #{inspect(reason)}")
+        end
+
+        :ok
+
+      _ ->
+        :ok
+    end
   end
 
   defp maybe_spawn_agent(_session, %{agent_template: nil}), do: :ok

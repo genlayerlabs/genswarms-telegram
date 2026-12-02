@@ -77,6 +77,16 @@ slot binding continues to use the host-side ID. The option defaults to `true`.
 Hosts seeking an identity-free agent-visible workspace path must also set
 `workspace_by: :slot` (or use a pattern without `{conversation_id}`).
 
+Hosts can observe the default runtime with an optional
+`session_opts.runtime_events` function, `fn event, session, context -> ... end`.
+Events: `:cold_spawn_started` (a fresh slot, before the agent is spawned and the
+first turn delivered), `:session_busy` (agent inbox full), `:delivery_delayed`
+(agent still initializing) and `:delivery_failed` (any other delivery error or
+exit). `session` is the runtime's own slot state and `context` holds only
+`:reason`; message text is never passed. The package sends no user-facing copy;
+the hook decides whether to notify, log or ignore. Hook errors are logged and
+swallowed. Without the hook the runtime behaves as before.
+
 For delayed agent completions, hosts can call the native sender callback
 `handle_agent_reply(from, text, context, state)` with immutable turn metadata:
 

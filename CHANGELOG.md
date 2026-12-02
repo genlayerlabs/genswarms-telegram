@@ -17,6 +17,8 @@
   `<prefix>:<key>:<payload>` callbacks are acked and skipped.
 - Ingress: opt-in `spam_guard` (built-in `SpamGuard` limits or a host fun)
   skips oversized, high-rate and repeated text before session delivery.
+- Session runtime: optional `session_opts.runtime_events` hook for cold spawn,
+  busy, initializing and failed delivery outcomes.
 - Sender: add the host-only `handle_agent_reply/4` callback for immutable turn
   context, keeping delayed replies in their original conversation and parent
   after slot reuse without granting the rebound slot edit authority. The reply
