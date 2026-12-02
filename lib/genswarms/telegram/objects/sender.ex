@@ -138,6 +138,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
       binding_authority: binding_authority,
       slot_prefix: Map.get(config, :slot_prefix, "telegram_agent"),
       slots: restore_bindings(delivery_effects),
+      turns: %{},
       send_sources: Map.get(config, :send_sources, [binding_authority]),
       progress_sources: Map.get(config, :progress_sources, [binding_authority]),
       typing_sources: Map.get(config, :typing_sources, [binding_authority]),
@@ -171,7 +172,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
   def interface do
     %{
       actions:
-        ~w(reply send send_batch progress typing bind_session unbind_session audit slot_reply capabilities examples validate_card stream_text answer_callback answer_web_app answer_inline_query answer_guest_query save_prepared_inline_message save_prepared_keyboard_button get_user_chat_boosts get_business_connection get_managed_bot_token replace_managed_bot_token get_managed_bot_access_settings set_managed_bot_access_settings get_user_personal_chat_messages set_my_commands delete_my_commands get_my_commands set_my_name get_my_name set_my_description get_my_description set_my_short_description get_my_short_description set_my_profile_photo remove_my_profile_photo set_chat_menu_button get_chat_menu_button set_my_default_administrator_rights get_my_default_administrator_rights create_invoice_link answer_shipping_query answer_pre_checkout_query get_my_star_balance get_star_transactions get_available_gifts send_gift gift_premium_subscription get_business_account_star_balance transfer_business_account_stars get_business_account_gifts get_user_gifts get_chat_gifts convert_gift_to_stars upgrade_gift transfer_gift verify_user verify_chat remove_user_verification remove_chat_verification read_business_message delete_business_messages set_business_account_name set_business_account_username set_business_account_bio set_business_account_profile_photo remove_business_account_profile_photo set_business_account_gift_settings approve_suggested_post decline_suggested_post set_passport_data_errors set_game_score get_game_high_scores refund_star_payment edit_user_star_subscription post_story repost_story edit_story delete_story send_card stream_card edit_card edit_message edit_caption edit_media edit_live_location stop_live_location edit_checklist edit_reply_markup stop_poll copy_message copy_messages forward_message forward_messages delete_message delete_messages send_media send_video_note send_live_photo send_sticker send_media_group send_paid_media send_poll send_checklist send_invoice send_game send_location send_venue send_contact send_dice send_chat_action set_reaction send_rich_raw) ++
+        ~w(reply send send_batch progress typing bind_session unbind_session turn audit slot_reply capabilities examples validate_card stream_text answer_callback answer_web_app answer_inline_query answer_guest_query save_prepared_inline_message save_prepared_keyboard_button get_user_chat_boosts get_business_connection get_managed_bot_token replace_managed_bot_token get_managed_bot_access_settings set_managed_bot_access_settings get_user_personal_chat_messages set_my_commands delete_my_commands get_my_commands set_my_name get_my_name set_my_description get_my_description set_my_short_description get_my_short_description set_my_profile_photo remove_my_profile_photo set_chat_menu_button get_chat_menu_button set_my_default_administrator_rights get_my_default_administrator_rights create_invoice_link answer_shipping_query answer_pre_checkout_query get_my_star_balance get_star_transactions get_available_gifts send_gift gift_premium_subscription get_business_account_star_balance transfer_business_account_stars get_business_account_gifts get_user_gifts get_chat_gifts convert_gift_to_stars upgrade_gift transfer_gift verify_user verify_chat remove_user_verification remove_chat_verification read_business_message delete_business_messages set_business_account_name set_business_account_username set_business_account_bio set_business_account_profile_photo remove_business_account_profile_photo set_business_account_gift_settings approve_suggested_post decline_suggested_post set_passport_data_errors set_game_score get_game_high_scores refund_star_payment edit_user_star_subscription post_story repost_story edit_story delete_story send_card stream_card edit_card edit_message edit_caption edit_media edit_live_location stop_live_location edit_checklist edit_reply_markup stop_poll copy_message copy_messages forward_message forward_messages delete_message delete_messages send_media send_video_note send_live_photo send_sticker send_media_group send_paid_media send_poll send_checklist send_invoice send_game send_location send_venue send_contact send_dice send_chat_action set_reaction send_rich_raw) ++
           @utility_actions ++ @chat_admin_actions ++ @sticker_actions
     }
   end
@@ -238,8 +239,14 @@ defmodule Genswarms.Telegram.Objects.Sender do
       end
 
     if valid_cid?(cid) and authorized? do
-      {:ok, state} = send_text(from, cid, msg, state, :reply)
-      {:noreply, state}
+      case take_turn(from, msg, state) do
+        {:ok, msg, state} ->
+          {:ok, state} = send_text(from, cid, msg, state, :reply)
+          {:noreply, state}
+
+        {:spent, state} ->
+          {:noreply, state}
+      end
     else
       {:noreply, state}
     end
@@ -445,6 +452,12 @@ defmodule Genswarms.Telegram.Objects.Sender do
       else: {:error, :unauthorized_binding}
   end
 
+  defp authorize_plumbing_action(from, :turn, _msg, state) do
+    if from == state.binding_authority,
+      do: {:ok, %{class: :plumbing}},
+      else: {:error, :unauthorized_binding}
+  end
+
   defp authorize_plumbing_action(from, :typing, msg, state) do
     case direct_target(from, Map.get(msg, "conversation_id"), state.typing_sources) do
       {:ok, cid} -> {:ok, %{class: :plumbing, target: cid}}
@@ -484,7 +497,33 @@ defmodule Genswarms.Telegram.Objects.Sender do
 
   defp dispatch_authorized(from, %{"action" => "unbind_session", "slot" => slot}, state) do
     if from == state.binding_authority do
-      {:ok, %{state | slots: Map.delete(state.slots, to_string(slot))}}
+      slot = to_string(slot)
+      {:ok, %{state | slots: Map.delete(state.slots, slot), turns: Map.delete(state.turns, slot)}}
+    else
+      {:error, :unauthorized_binding, state}
+    end
+  end
+
+  # Turn-scoped clamp: bind like bind_session, and arm exactly one reply.
+  defp dispatch_authorized(
+         from,
+         %{"action" => "turn", "slot" => slot, "conversation_id" => cid} = msg,
+         state
+       ) do
+    if from == state.binding_authority do
+      parent = Map.get(msg, "reply_to_message_id")
+      slot = to_string(slot)
+      # the turn owes its reply, so the conversation spam window can't hold it;
+      # max/2 (not +1) so a `typing` for the same inbound doesn't double-count
+      state = note_inbound(state, cid, parent)
+      state = %{state | owed: Map.update(state.owed, cid, 1, &max(&1, 1))}
+
+      {:ok,
+       %{
+         state
+         | slots: Map.put(state.slots, slot, cid),
+           turns: Map.put(state.turns, slot, {:armed, parent})
+       }}
     else
       {:error, :unauthorized_binding, state}
     end
@@ -513,8 +552,12 @@ defmodule Genswarms.Telegram.Objects.Sender do
   defp dispatch_authorized(from, %{"action" => "progress"} = msg, state),
     do: send_progress(from, msg, state)
 
-  defp dispatch_authorized(from, %{"action" => "reply"} = msg, state),
-    do: send_text(from, msg, state, :reply)
+  defp dispatch_authorized(from, %{"action" => "reply"} = msg, state) do
+    case take_turn(from, msg, state) do
+      {:ok, msg, state} -> send_text(from, msg, state, :reply)
+      {:spent, state} -> {:ok, state}
+    end
+  end
 
   defp dispatch_authorized(from, %{"action" => "send"} = msg, state),
     do: send_text(from, msg, state, :proactive)
@@ -3674,6 +3717,25 @@ defmodule Genswarms.Telegram.Objects.Sender do
     end
   rescue
     _ -> %{}
+  end
+
+  # Slots without a `turn` entry (bind_session-only) are never clamped.
+  defp take_turn(from, msg, state) do
+    slot = to_string(from)
+
+    case Map.get(state.turns, slot) do
+      nil ->
+        {:ok, msg, state}
+
+      {:armed, parent} ->
+        {:ok, Map.put_new(msg, "reply_to_message_id", parent),
+         %{state | turns: Map.put(state.turns, slot, :spent)}}
+
+      :spent ->
+        cid = Map.get(state.slots, slot)
+        _ = maybe_effect(state, :reply_suppressed, [cid, %{origin: :turn_clamp, from: from}])
+        {:spent, record_send(state, cid, nil, {:error, :turn_spent})}
+    end
   end
 
   defp agent_like?(from, state), do: String.starts_with?(from, state.slot_prefix <> "_")
