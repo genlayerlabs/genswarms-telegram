@@ -8,6 +8,9 @@
   clamp, redaction, and logical delivery feedback remain on the shared path.
 - Parser: retain bounded voice-file metadata and topic close/reopen service
   events for host-owned transcription and session lifecycle handling.
+- Tests: broaden the product-neutrality guard (importer names, callback
+  prefixes, action names, workspace paths) with labelled failures and an
+  explicit allowlist.
 
 ## 0.6.6 - 2026-09-05
 
