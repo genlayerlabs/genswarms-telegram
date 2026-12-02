@@ -473,7 +473,8 @@ typing indicator for a bound slot while they work:
 `{"action":"chat_action","slot":"telegram_agent_0","state":"start"}` /
 `"state":"stop"`. The conversation comes from the slot binding; a message that
 names `conversation_id` is refused. Typing refreshes every 4s and ends on stop,
-reply, unbind, or after 15 refreshes.
+reply, unbind, re-bind to another conversation, or after 15 typing
+calls (1 initial + 14 refreshes).
 
 ### One reply per turn: `turn`
 

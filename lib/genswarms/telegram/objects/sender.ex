@@ -292,6 +292,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
            state
            | typing: Map.delete(state.typing, cid),
              owed: Map.delete(state.owed, cid),
+             chat_leases: drop_leases_for(state.chat_leases, cid),
              last_reply_ms: Map.delete(state.last_reply_ms, cid),
              last_reply_sig: Map.delete(state.last_reply_sig, cid)
          }}
@@ -507,7 +508,8 @@ defmodule Genswarms.Telegram.Objects.Sender do
   end
 
   defp authorize_plumbing_action(from, :chat_action, _msg, state) do
-    if from in state.chat_action_sources,
+    # Agent slots must not drive typing in another slot's conversation.
+    if from in state.chat_action_sources and not agent_like?(to_string(from), state),
       do: {:ok, %{class: :plumbing}},
       else: {:error, :unauthorized_action}
   end
@@ -537,6 +539,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
          state
        ) do
     if from == state.binding_authority do
+      state = rebind_chat_lease(to_string(slot), cid, state)
       {:ok, %{state | slots: Map.put(state.slots, to_string(slot), cid)}}
     else
       {:error, :unauthorized_binding, state}
@@ -562,6 +565,7 @@ defmodule Genswarms.Telegram.Objects.Sender do
     if from == state.binding_authority do
       parent = Map.get(msg, "reply_to_message_id")
       slot = to_string(slot)
+      state = rebind_chat_lease(slot, cid, state)
       # the turn owes its reply, so the conversation spam window can't hold it;
       # max/2 (not +1) so a `typing` for the same inbound doesn't double-count
       state = note_inbound(state, cid, parent)
@@ -601,9 +605,13 @@ defmodule Genswarms.Telegram.Objects.Sender do
   # Trusted helper typing lease: the conversation always comes from the slot
   # binding, never from the helper. Refresh reuses the bounded typing ticks.
   defp dispatch_authorized(_from, %{"action" => "chat_action"} = msg, state) do
-    slot = to_string(Map.get(msg, "slot"))
+    raw_slot = Map.get(msg, "slot")
+    slot = if is_binary(raw_slot) or is_atom(raw_slot), do: to_string(raw_slot)
 
     cond do
+      is_nil(slot) ->
+        {:error, :invalid_chat_action, state}
+
       Map.has_key?(msg, "conversation_id") ->
         {:error, :conversation_not_allowed, state}
 
@@ -4033,8 +4041,19 @@ defmodule Genswarms.Telegram.Objects.Sender do
       else: state
   end
 
+  defp rebind_chat_lease(slot, cid, state) do
+    case Map.get(state.chat_leases, slot) do
+      nil -> state
+      ^cid -> state
+      _old -> stop_chat_lease(slot, state)
+    end
+  end
+
+  defp drop_leases_for(leases, cid), do: Map.reject(leases, fn {_slot, c} -> c == cid end)
+
   defp reply_typing(cid, state) do
     owed = max(0, Map.get(state.owed, cid, 0) - 1)
+    state = %{state | chat_leases: drop_leases_for(state.chat_leases, cid)}
 
     if owed > 0 do
       keep_typing(cid, %{state | owed: Map.put(state.owed, cid, owed)})
