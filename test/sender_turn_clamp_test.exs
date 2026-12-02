@@ -1,7 +1,8 @@
 defmodule Genswarms.Telegram.SenderTurnClampTest do
   @moduledoc """
   Turn-scoped one-reply clamp: a `turn` control message from the binding
-  authority binds the slot and arms exactly one agent reply.
+  authority binds the slot and queues one reply allowance (FIFO, bounded,
+  expiring), threaded to its message.
   """
   use ExUnit.Case, async: true
 
@@ -15,6 +16,7 @@ defmodule Genswarms.Telegram.SenderTurnClampTest do
     def before_send(_payload), do: :ok
     def after_send(_payload, _result), do: :ok
     def delivery_failed(_payload, _reason), do: :ok
+    def redact_outbound("REDACT-ALL", _meta), do: ""
     def redact_outbound(text, _meta), do: text
 
     def reply_suppressed(cid, meta, %{test_pid: pid}) do
@@ -170,7 +172,7 @@ defmodule Genswarms.Telegram.SenderTurnClampTest do
     s = Enum.reduce(1..25, s, &turn(&2, %{"reply_to_message_id" => &1}))
 
     assert %{queue: queue} = s.turns[to_string(@slot)]
-    assert queue == Enum.to_list(6..25)
+    assert Enum.map(queue, &elem(&1, 0)) == Enum.to_list(6..25)
   end
 
   test "bind_session after a turn removes the clamp", %{state: s} do
@@ -220,5 +222,97 @@ defmodule Genswarms.Telegram.SenderTurnClampTest do
     assert (s
             |> turn(%{"reply_to_message_id" => 6})
             |> turn(%{"reply_to_message_id" => 7})).owed[@cid] == 2
+  end
+
+  defp boot(extra) do
+    Sender.new(
+      Map.merge(%{dry_run: true, delivery_effects: {Effects, %{test_pid: self()}}}, extra)
+    )
+  end
+
+  defp agent_reply(state, text, parent) do
+    ctx = %{conversation_id: @cid, reply_to_message_id: parent}
+    {:noreply, state} = Sender.handle_agent_reply(@slot, text, ctx, state)
+    state
+  end
+
+  defp spent?(state), do: Enum.any?(state.sent, &match?(%{result: {:error, :turn_spent}}, &1))
+
+  test "a retried turn for the same message does not queue a second allowance", %{state: s} do
+    s = s |> turn(%{"reply_to_message_id" => 5}) |> turn(%{"reply_to_message_id" => 5})
+
+    assert s.owed[@cid] == 1
+    s = s |> reply("a") |> reply("b")
+
+    assert [5] = parents(s)
+    assert spent?(s)
+  end
+
+  test "allowances older than turn_ttl_ms expire on the next turn" do
+    s = boot(%{turn_ttl_ms: 1}) |> turn(%{"reply_to_message_id" => 1})
+    Process.sleep(5)
+    s = s |> turn(%{"reply_to_message_id" => 2}) |> reply("a") |> reply("b")
+
+    assert [2] = parents(s)
+    assert spent?(s)
+  end
+
+  test "allowances older than turn_ttl_ms expire when a reply arrives" do
+    s = boot(%{turn_ttl_ms: 1}) |> turn(%{"reply_to_message_id" => 1})
+    Process.sleep(5)
+    s = reply(s, "late")
+
+    assert sends(s) == []
+    assert spent?(s)
+  end
+
+  test "turn_ttl_ms is validated at boot" do
+    assert_raise ArgumentError, fn -> boot(%{turn_ttl_ms: 0}) end
+    assert_raise ArgumentError, fn -> boot(%{turn_ttl_ms: "10m"}) end
+  end
+
+  test "a reply naming a queued parent consumes that entry, not the head", %{state: s} do
+    s =
+      s
+      |> turn(%{"reply_to_message_id" => 1})
+      |> turn(%{"reply_to_message_id" => 2})
+      |> reply("to two", %{"reply_to_message_id" => 2})
+      |> reply("to one")
+
+    assert [1, 2] = parents(s)
+  end
+
+  test "handle_agent_reply/4: a named parent consumes it, nil means not set", %{state: s} do
+    s =
+      s
+      |> turn(%{"reply_to_message_id" => 1})
+      |> turn(%{"reply_to_message_id" => 2})
+      |> agent_reply("to two", 2)
+      |> agent_reply("to one", nil)
+
+    assert [1, 2] = parents(s)
+  end
+
+  test "an empty or fully redacted reply does not consume the allowance", %{state: s} do
+    s = s |> turn() |> reply("   ") |> reply("REDACT-ALL") |> reply("real answer")
+
+    assert [%{payload: %{text: "real answer"}}] = sends(s)
+    refute spent?(s)
+  end
+
+  test "a helper slot_reply never consumes the agent's allowance" do
+    s = boot(%{slot_reply_sources: [:helper]}) |> turn()
+
+    {:noreply, s} =
+      Sender.handle_message(
+        :helper,
+        %{"action" => "slot_reply", "slot" => to_string(@slot), "content" => "working on it"},
+        s
+      )
+
+    s = reply(s, "answer")
+
+    assert "answer" in Enum.map(sends(s), & &1.payload.text)
+    refute spent?(s)
   end
 end
