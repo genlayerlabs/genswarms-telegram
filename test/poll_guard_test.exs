@@ -91,7 +91,11 @@ defmodule Genswarms.Telegram.PollGuardTest do
     update = %{"update_id" => 1, "message" => %{"chat" => %{"id" => -1}, "text" => "hi"}}
 
     assert {:reply, body, _} =
-             Ingress.handle_message(:test, %{"action" => "inject_update", "update" => update}, state)
+             Ingress.handle_message(
+               :test,
+               %{"action" => "inject_update", "update" => update},
+               state
+             )
 
     refute Jason.decode!(body)["error"] == ":unauthorized_inject"
     PollGuard.release(lock)
